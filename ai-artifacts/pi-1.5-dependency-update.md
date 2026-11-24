@@ -17,3 +17,7 @@ Non-fake startup checks the running Pi version against `src/domain.ts`'s `PI_VER
 - `git diff --check`: exit 0.
 
 Live microphone/Realtime behavior and an installed Pi TUI session were not tested. Updating the local lock does not prove GitHub has closed its alerts; that requires the lead's reviewed change to reach the default branch. Raw diagnosis and verification logs are under `/tmp/oss-pass-pi-voice/`.
+
+## Current pin
+
+Pi Voice now requires Pi 1.5.2 exactly. `PI_VERSION`, the three peer pins, the three development pins, the lockfile entries, the startup guard tests, and the README agree on 1.5.2. Undici remains the single 8.12.3 copy required by Pi coding-agent. The 1.5.0 notes above record the Undici unblock; they are not the supported version.

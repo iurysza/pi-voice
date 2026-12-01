@@ -20,4 +20,4 @@ Live microphone/Realtime behavior and an installed Pi TUI session were not teste
 
 ## Current pin
 
-Pi Voice now requires Pi 1.5.2 exactly. `PI_VERSION`, the three peer pins, the three development pins, the lockfile entries, the startup guard tests, and the README agree on 1.5.2. Undici remains the single 8.12.3 copy required by Pi coding-agent. The 1.5.0 notes above record the Undici unblock; they are not the supported version.
+Pi Voice now requires Pi 1.6.0 exactly. `PI_VERSION`, the three peer pins, the three development pins, the lockfile entries, the startup guard tests, and the README agree on 1.6.0. Pi coding-agent 1.6.0 requires Undici 8.12.4, still the only copy in the lockfile. pi-tui 1.6 `render()` returns `readonly string[]` and may reuse that array, so captured overlay frames keep the readonly element type. The 1.5.0 notes above record the Undici unblock; 1.5.2 was the previous supported pin.

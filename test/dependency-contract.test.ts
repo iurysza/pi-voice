@@ -25,24 +25,24 @@ function installedVersion(packagePath: string): string {
   return Schema.decodeUnknownSync(InstalledPackage)(metadata).version;
 }
 
-test('Pi runtime guard, peer pins, development pins, and installed lock entries agree on 1.5.2', () => {
-  assert.equal(PI_VERSION, '1.5.2');
+test('Pi runtime guard, peer pins, development pins, and installed lock entries agree on 1.6.0', () => {
+  assert.equal(PI_VERSION, '1.6.0');
 
   for (const name of ['@earendil-works/pi-ai', '@earendil-works/pi-coding-agent', '@earendil-works/pi-tui']) {
-    assert.equal(manifest.peerDependencies[name], '1.5.2', `${name} peer pin`);
-    assert.equal(manifest.devDependencies[name], '1.5.2', `${name} development pin`);
+    assert.equal(manifest.peerDependencies[name], '1.6.0', `${name} peer pin`);
+    assert.equal(manifest.devDependencies[name], '1.6.0', `${name} development pin`);
     const entries = Object.entries(lock.packages).filter(([location]) => location.endsWith(`node_modules/${name}`));
 
-    assert.deepEqual(entries.map(([location, entry]) => [location, entry.version]), [[`node_modules/${name}`, '1.5.2']]);
-    assert.equal(installedVersion(`node_modules/${name}`), '1.5.2', `${name} installed version`);
+    assert.deepEqual(entries.map(([location, entry]) => [location, entry.version]), [[`node_modules/${name}`, '1.6.0']]);
+    assert.equal(installedVersion(`node_modules/${name}`), '1.6.0', `${name} installed version`);
   }
 });
 
-test('Pi resolves only Undici 8.12.3, above the alert fixed version 8.12.2', () => {
-  assert.equal(lock.packages['node_modules/@earendil-works/pi-coding-agent']?.dependencies?.undici, '8.12.3');
+test('Pi resolves only Undici 8.12.4, above the alert fixed version 8.12.2', () => {
+  assert.equal(lock.packages['node_modules/@earendil-works/pi-coding-agent']?.dependencies?.undici, '8.12.4');
   const entries = Object.entries(lock.packages).filter(([location]) => location.endsWith('node_modules/undici'));
 
   // An exact independent baseline rejects vulnerable copies, including nested ones.
-  assert.deepEqual(entries.map(([location, entry]) => [location, entry.version]), [['node_modules/undici', '8.12.3']]);
-  assert.equal(installedVersion('node_modules/undici'), '8.12.3');
+  assert.deepEqual(entries.map(([location, entry]) => [location, entry.version]), [['node_modules/undici', '8.12.4']]);
+  assert.equal(installedVersion('node_modules/undici'), '8.12.4');
 });

@@ -17,7 +17,7 @@ class FakeUi {
   widget: unknown;
   status = new Map<string, string | undefined>();
   overlayKeys: string[] = [];
-  overlayFrames: string[][] = [];
+  overlayFrames: (readonly string[])[] = [];
   entries: Array<{ customType: string; data: unknown }> = [];
   theme = { fg(role: string, text: string) { return `${role}:${text}`; } };
   async custom<A>(factory: Parameters<typeof runScriptedCustom<A>>[0], options?: { overlay?: boolean }) {
@@ -96,8 +96,8 @@ function fakePi() {
   return { api: api as unknown as ExtensionAPI, commands, events, bus, messages, messageOptions, ctx, ui, renderers };
 }
 
-for (const version of ['1.5.2', '1.4.0']) {
-  test(`non-fake startup ${version === '1.5.2' ? 'accepts' : 'rejects'} injected Pi ${version}`, async t => {
+for (const version of ['1.6.0', '1.4.0']) {
+  test(`non-fake startup ${version === '1.6.0' ? 'accepts' : 'rejects'} injected Pi ${version}`, async t => {
     const previousTransport = process.env.PI_VOICE_TRANSPORT;
     delete process.env.PI_VOICE_TRANSPORT;
     t.after(() => {
@@ -131,7 +131,7 @@ for (const version of ['1.5.2', '1.4.0']) {
     });
     await pi.commands.get('voice')?.handler('start', pi.ctx);
 
-    if (version === '1.5.2') {
+    if (version === '1.6.0') {
       assert.equal(opened, true);
       assert.equal(closed, false);
       assert.equal(renderedWidget(pi.ui), `dim:${STATUS_GLYPH.connecting}  connecting`);
@@ -147,7 +147,7 @@ for (const version of ['1.5.2', '1.4.0']) {
       assert.deepEqual(sent, []);
       assert.equal(renderedWidget(pi.ui), undefined);
       assert.ok(pi.ui.notices.some(notice => notice.level === 'error'
-        && notice.message.includes('Pi Voice requires Pi 1.5.2; found 1.4.0')));
+        && notice.message.includes('Pi Voice requires Pi 1.6.0; found 1.4.0')));
     }
   });
 }

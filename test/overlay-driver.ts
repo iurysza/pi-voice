@@ -1,7 +1,7 @@
 import { getKeybindings, ProcessTerminal, TuiMainScreen, type Component, type TUI } from '@earendil-works/pi-tui';
 import type { Theme } from '@earendil-works/pi-coding-agent';
 
-export type OverlayScriptState = { overlayKeys: string[]; overlayFrames: string[][] };
+export type OverlayScriptState = { overlayKeys: string[]; overlayFrames: (readonly string[])[] };
 
 export type ScriptedFactory<A> = (tui: TUI, theme: Theme, keybindings: never, done: (value: A) => void) => Component | Promise<Component>;
 

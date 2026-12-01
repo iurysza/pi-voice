@@ -33,7 +33,7 @@ function prefs(patch: Partial<VoicePreferences> = {}): VoicePreferences {
 
 function uiWithKeys(overlayKeys: string[], editorValue?: string) {
   const notices: string[] = [];
-  const frames: string[][] = [];
+  const frames: (readonly string[])[] = [];
   const keys = [...overlayKeys];
   const editorCalls: { title: string; prefill?: string }[] = [];
 

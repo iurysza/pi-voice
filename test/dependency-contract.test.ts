@@ -25,16 +25,16 @@ function installedVersion(packagePath: string): string {
   return Schema.decodeUnknownSync(InstalledPackage)(metadata).version;
 }
 
-test('Pi runtime guard, peer pins, development pins, and installed lock entries agree on 1.6.0', () => {
-  assert.equal(PI_VERSION, '1.6.0');
+test('Pi runtime guard, peer pins, development pins, and installed lock entries agree on 1.7.0', () => {
+  assert.equal(PI_VERSION, '1.7.0');
 
   for (const name of ['@earendil-works/pi-ai', '@earendil-works/pi-coding-agent', '@earendil-works/pi-tui']) {
-    assert.equal(manifest.peerDependencies[name], '1.6.0', `${name} peer pin`);
-    assert.equal(manifest.devDependencies[name], '1.6.0', `${name} development pin`);
+    assert.equal(manifest.peerDependencies[name], '1.7.0', `${name} peer pin`);
+    assert.equal(manifest.devDependencies[name], '1.7.0', `${name} development pin`);
     const entries = Object.entries(lock.packages).filter(([location]) => location.endsWith(`node_modules/${name}`));
 
-    assert.deepEqual(entries.map(([location, entry]) => [location, entry.version]), [[`node_modules/${name}`, '1.6.0']]);
-    assert.equal(installedVersion(`node_modules/${name}`), '1.6.0', `${name} installed version`);
+    assert.deepEqual(entries.map(([location, entry]) => [location, entry.version]), [[`node_modules/${name}`, '1.7.0']]);
+    assert.equal(installedVersion(`node_modules/${name}`), '1.7.0', `${name} installed version`);
   }
 });
 

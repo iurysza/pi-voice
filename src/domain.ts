@@ -1,6 +1,6 @@
 import { Effect, Option, Predicate, Schema } from 'effect';
 
-export const PI_VERSION = '1.6.0';
+export const PI_VERSION = '1.7.0';
 
 export class VoiceError extends Schema.TaggedError<VoiceError>()('VoiceError', { code: Schema.String, message: Schema.String }) {}
 

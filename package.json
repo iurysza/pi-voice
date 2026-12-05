@@ -34,7 +34,7 @@
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "1.7.0",
-    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@earendil-works/pi-coding-agent": "1.8.0",
     "@earendil-works/pi-tui": "1.7.0",
     "typebox": "1.4.7"
   },
@@ -44,7 +44,7 @@
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "1.7.0",
-    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@earendil-works/pi-coding-agent": "1.8.0",
     "@earendil-works/pi-tui": "1.7.0",
     "@effect/language-service": "0.87.5",
     "@oxlint/plugins": "1.96.0",

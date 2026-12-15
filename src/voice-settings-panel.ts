@@ -2,6 +2,7 @@ import { Effect, Option } from 'effect';
 import { ActionMenu, type ActionItem } from './action-menu.ts';
 import { OVERLAY_FOOTER, PromptOverlay, presentOverlay, type OverlayUi } from './overlay.ts';
 import {
+  AUDIO_HOSTS,
   DEFAULT_REALTIME_VOICE,
   DEFAULT_SETTINGS_PATH,
   PlaybackPadding,
@@ -13,6 +14,7 @@ import {
   saveVoicePreferences,
   type VoiceSettings,
 } from './settings.ts';
+import { resolveAudioHost } from './media.ts';
 import { effectiveLiveInstructions, storedLiveInstructions } from './prompt.ts';
 
 export const VOICE_STYLES = [
@@ -27,7 +29,7 @@ type SettingsUi = OverlayUi & {
   notify(message: string, level?: 'info' | 'warning' | 'error'): void;
 };
 
-type PanelAction = 'voice' | 'style' | 'instructions' | 'prompt' | 'threshold' | 'silence' | 'interrupt' | 'padding' | 'backend' | 'statusLine' | 'save';
+type PanelAction = 'info' | 'voice' | 'style' | 'instructions' | 'prompt' | 'threshold' | 'silence' | 'interrupt' | 'echo' | 'padding' | 'backend' | 'statusLine' | 'strip' | 'audioHost' | 'shortcut' | 'save';
 
 export type VoiceSettingsResult = {
   readonly saved: boolean;
@@ -123,9 +125,13 @@ type Draft = {
   vadThreshold: number;
   vadSilenceDurationMs: number;
   interruptResponse: boolean;
+  halfDuplex: boolean;
   playbackPaddingMs: number;
   showBackendMessages: boolean;
   showStatusLine: boolean;
+  audioHost: typeof AUDIO_HOSTS[number];
+  muteShortcut: string;
+  showStrip: boolean;
 };
 
 function draftFrom(settings: VoiceSettings): Draft {
@@ -138,9 +144,13 @@ function draftFrom(settings: VoiceSettings): Draft {
     vadThreshold: settings.vadThreshold,
     vadSilenceDurationMs: settings.vadSilenceDurationMs,
     interruptResponse: settings.interruptResponse,
+    halfDuplex: settings.halfDuplex,
     playbackPaddingMs: settings.playbackPaddingMs,
     showBackendMessages: settings.showBackendMessages,
     showStatusLine: settings.showStatusLine,
+    audioHost: settings.audioHost,
+    muteShortcut: settings.muteShortcut,
+    showStrip: settings.showStrip,
   };
 }
 
@@ -151,7 +161,10 @@ function sessionFieldsChanged(draft: Draft, original: Draft): boolean {
     || draft.vadThreshold !== original.vadThreshold
     || draft.vadSilenceDurationMs !== original.vadSilenceDurationMs
     || draft.interruptResponse !== original.interruptResponse
-    || draft.playbackPaddingMs !== original.playbackPaddingMs;
+    || draft.halfDuplex !== original.halfDuplex
+    || draft.playbackPaddingMs !== original.playbackPaddingMs
+    || draft.audioHost !== original.audioHost
+    || draft.showStrip !== original.showStrip;
 }
 
 function savedNotice(sessionLive: boolean, restart: boolean): string {
@@ -192,9 +205,14 @@ export async function showVoiceSettings(
       { key: 'h', label: 'Speech threshold', description: draft.vadThreshold.toFixed(2), value: 'threshold' },
       { key: 'p', label: 'Pause before replying', description: `${draft.vadSilenceDurationMs} ms`, value: 'silence' },
       { key: 'b', label: 'Allow interruptions', description: onOff(draft.interruptResponse), value: 'interrupt' },
+      { key: 'e', label: 'Echo guard (half-duplex)', description: onOff(draft.halfDuplex), value: 'echo' },
       { key: 'd', label: 'Playback padding', description: `${draft.playbackPaddingMs} ms`, value: 'padding' },
       { key: 'r', label: 'Show Pi → voice messages', description: onOff(draft.showBackendMessages), value: 'backend' },
       { key: 'l', label: 'Show status line', description: onOff(draft.showStatusLine), value: 'statusLine' },
+      { key: 'w', label: 'Voice strip', description: onOff(draft.showStrip), value: 'strip' },
+      { key: 'u', label: 'Audio host', description: draft.audioHost, value: 'audioHost' },
+      { key: 'm', label: 'Mute shortcut', description: `${draft.muteShortcut} (applies after Pi restarts)`, value: 'shortcut' },
+      { key: 'n', label: 'Audio host in use', description: resolveAudioHost(draft.audioHost).kind, value: 'info' },
       { key: 'a', label: 'Save changes', value: 'save' },
     ], { subtitle: sessionLive ? 'Session changes restart a live session' : 'Changes apply to your next voice session' });
 
@@ -202,6 +220,30 @@ export async function showVoiceSettings(
 
     if (action === 'interrupt') {
       draft.interruptResponse = !draft.interruptResponse;
+      continue;
+    }
+
+    if (action === 'echo') {
+      draft.halfDuplex = !draft.halfDuplex;
+      continue;
+    }
+
+    if (action === 'info') continue;
+
+    if (action === 'strip') {
+      draft.showStrip = !draft.showStrip;
+      continue;
+    }
+
+    if (action === 'audioHost') {
+      draft.audioHost = AUDIO_HOSTS[(AUDIO_HOSTS.indexOf(draft.audioHost) + 1) % AUDIO_HOSTS.length]!;
+      continue;
+    }
+
+    if (action === 'shortcut') {
+      const edited = await prompt(ui, 'Voice › Mute shortcut', draft.muteShortcut, 'A Pi key id such as alt+m or ctrl+shift+m (not ctrl+m, which is Enter). Restart Pi to apply.');
+
+      if (edited?.trim()) draft.muteShortcut = edited.trim();
       continue;
     }
 

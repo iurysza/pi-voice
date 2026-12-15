@@ -2,7 +2,8 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { EventEmitter } from 'node:events';
-import { Effect } from 'effect';
+import { fileURLToPath } from 'node:url';
+import { Effect, Option, Schema } from 'effect';
 import { VoiceError, atomic, requireValue } from './domain.ts';
 
 export const SAMPLE_RATE = 24000;
@@ -10,7 +11,7 @@ export const SAMPLE_RATE = 24000;
 export const FRAME_BYTES = 4800 * 2;
 
 export interface Media {
-  readonly kind: 'fake' | 'sox';
+  readonly kind: 'fake' | 'sox' | 'helper';
   readonly onCapture: (listener: (frame: Uint8Array) => void) => () => void;
   readonly onError: (listener: (message: string) => void) => () => void;
   readonly writePlayback: (buffer: Uint8Array) => void;
@@ -362,4 +363,203 @@ export const acquireSoxMedia = Effect.fn('acquireSoxMedia')(function*(options: {
   }), resource => Effect.promise(() => resource.close()));
 
   return media;
+});
+
+export type AudioHostSetting = 'auto' | 'helper' | 'sox';
+
+export type ResolvedAudioHost = { readonly kind: 'helper'; readonly path: string } | { readonly kind: 'sox' };
+
+export function helperBinaryPath(): string {
+  return process.env.PI_VOICE_HOST || fileURLToPath(new URL('../../host/target/release/pi-voice-host', import.meta.url));
+}
+
+/** `auto` picks the helper when its binary exists. `helper` always names it, so a missing binary fails loudly at spawn. */
+export function resolveAudioHost(setting: AudioHostSetting): ResolvedAudioHost {
+  const path = helperBinaryPath();
+
+  if (setting === 'sox') return { kind: 'sox' };
+
+  if (setting === 'helper' || existsSync(path)) return { kind: 'helper', path };
+
+  return { kind: 'sox' };
+}
+
+const HelperEvent = Schema.Union([
+  Schema.Struct({ event: Schema.Literal('ready'), inputRate: Schema.optionalKey(Schema.Number), outputRate: Schema.optionalKey(Schema.Number) }),
+  Schema.Struct({ event: Schema.Literal('error'), message: Schema.String }),
+]);
+
+export type HelperEvent = typeof HelperEvent.Type;
+
+/** Parse one stderr line. Unknown or malformed lines yield None. */
+export function parseHelperLine(line: string): Option.Option<HelperEvent> {
+  return Schema.decodeUnknownOption(Schema.fromJsonString(HelperEvent))(line.trim());
+}
+
+export const HELPER_READY_TIMEOUT_MS = 5000;
+
+export const acquireHelperMedia = Effect.fn('acquireHelperMedia')(function*(options: {
+  readonly path: string;
+  readonly readyTimeoutMs?: number;
+}) {
+  const media = yield* Effect.acquireRelease(Effect.tryPromise({
+    try: () => startHelper(options.path, options.readyTimeoutMs ?? HELPER_READY_TIMEOUT_MS),
+    catch: error => error instanceof VoiceError ? error : new VoiceError({ code: 'media-missing', message: 'Voice audio helper could not start.' }),
+  }), resource => Effect.promise(() => resource.close()));
+
+  return media;
+});
+
+function startHelper(path: string, readyTimeoutMs: number): Promise<Media> {
+  return new Promise((resolve, reject) => {
+    const events = new EventEmitter();
+    const child = spawn(path, ['--control-fd', '3'], { stdio: ['pipe', 'pipe', 'pipe', 'pipe'] });
+    let ready = false;
+    let closed = false;
+    let captureEnabled = true;
+    let lastError: string | undefined;
+    let pending = Buffer.alloc(0);
+    let stderrBuffer = '';
+    // Chunks held back while Node's stdin buffer is full, so a flush leaves no stale bytes behind.
+    let held: Buffer[] = [];
+    let blocked = false;
+    const control = child.stdio[3];
+
+    const flushHeld = () => {
+      blocked = false;
+
+      while (held.length > 0 && child.stdin?.writable) {
+        const next = held.shift();
+
+        if (next && child.stdin.write(next) === false) {
+          blocked = true;
+
+          return;
+        }
+      }
+    };
+
+    const settle = (error?: VoiceError, media?: Media) => {
+      clearTimeout(timer);
+
+      if (error) {
+        try { child.kill('SIGTERM'); } catch { /* already gone */ }
+
+        reject(error);
+      } else if (media) resolve(media);
+    };
+
+    const timer = setTimeout(() => { if (!ready) settle(new VoiceError({ code: 'media-missing', message: 'Voice audio helper did not report ready.' })); }, readyTimeoutMs);
+
+    const media: Media = {
+      kind: 'helper',
+      onCapture(listener) { events.on('capture', listener);
+
+ return () => { events.off('capture', listener); }; },
+      onError(listener) { events.on('fail', listener);
+
+ return () => { events.off('fail', listener); }; },
+      writePlayback(buffer) {
+        if (closed || buffer.byteLength === 0 || !child.stdin?.writable) return;
+        const chunk = Buffer.from(buffer);
+
+        if (blocked) {
+          held.push(chunk);
+
+          return;
+        }
+
+        if (child.stdin.write(chunk) === false) blocked = true;
+      },
+      // Contract 1 has no flush command; audio already inside the helper plays out.
+      finishPlayback() { /* The helper drains on its own. */ },
+      clearPlayback() {
+        if (closed) return;
+        held = [];
+
+        if (control && 'writable' in control && control.writable) control.write('F');
+      },
+      setCaptureEnabled(enabled) {
+        if (closed || enabled === captureEnabled) return;
+        captureEnabled = enabled;
+
+        // The helper keeps capturing so echo-cancel history stays warm; muted bytes are dropped here.
+        if (!enabled) pending = Buffer.alloc(0);
+      },
+      async close() {
+        if (closed) return;
+        closed = true;
+        captureEnabled = false;
+        events.removeAllListeners();
+        held = [];
+
+        try { control?.destroy(); } catch { /* already closed */ }
+
+        try { child.stdin?.end(); } catch { /* already closed */ }
+
+        child.kill('SIGTERM');
+      },
+    };
+
+    child.stdin?.on('error', () => undefined);
+    child.stdin?.on('drain', flushHeld);
+    control?.on('error', error => {
+      if (closed) return;
+      events.emit('fail', `Voice audio helper control channel failed: ${error.message}`);
+    });
+    child.stdout?.on('error', () => undefined);
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (closed || !captureEnabled) return;
+      pending = Buffer.concat([pending, chunk]);
+
+      while (pending.length >= FRAME_BYTES) {
+        const frame = pending.subarray(0, FRAME_BYTES);
+        pending = pending.subarray(FRAME_BYTES);
+        events.emit('capture', frame);
+      }
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrBuffer += chunk.toString('utf8');
+      let newline = stderrBuffer.indexOf('\n');
+
+      while (newline >= 0) {
+        const line = stderrBuffer.slice(0, newline);
+        stderrBuffer = stderrBuffer.slice(newline + 1);
+        newline = stderrBuffer.indexOf('\n');
+        const parsed = parseHelperLine(line);
+
+        if (Option.isNone(parsed)) continue;
+
+        if (parsed.value.event === 'ready' && !ready) {
+          ready = true;
+          settle(undefined, media);
+        } else if (parsed.value.event === 'error') lastError = parsed.value.message;
+      }
+    });
+    child.once('error', error => {
+      const missing = 'code' in error && error.code === 'ENOENT';
+      settle(new VoiceError({ code: 'media-missing', message: missing ? 'Voice audio helper binary was not found.' : error.message }));
+    });
+    child.once('exit', code => {
+      if (!ready) {
+        settle(new VoiceError({ code: 'media-missing', message: lastError ?? 'Voice audio helper exited before it was ready.' }));
+
+        return;
+      }
+
+      if (closed) return;
+      closed = true;
+      events.emit('fail', lastError ?? `Voice audio helper exited${code === null ? '' : ` with code ${code}`}.`);
+    });
+  });
+}
+
+export const acquireMedia = Effect.fn('acquireMedia')(function*(host: ResolvedAudioHost, options: {
+  readonly captureCommand?: readonly string[] | null;
+  readonly playbackCommand?: readonly string[] | null;
+  readonly playbackPaddingMs?: number;
+}) {
+  if (host.kind === 'helper') return yield* acquireHelperMedia({ path: host.path });
+
+  return yield* acquireSoxMedia(options);
 });

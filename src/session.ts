@@ -3,18 +3,28 @@ import {
   beginStop,
   completeDelegation,
   completeTranscript,
+  effectiveHalfDuplex,
+  LEVEL_SAMPLE_MS,
+  noteHeard,
+  peakOf,
+  sampleLevels,
   fail,
   fingerprint,
   markBackendStarted,
   markTransportReady,
+  micOpen,
+  noteUserSpeech,
   noteTypedInput,
   noteVoiceInput,
   queueSpeech,
   requestRetry,
   reset,
+  pcmDurationMs,
+  setAssistantSpeaking,
   takeQueuedSpeech,
   toggleMute,
   applyTranscriptDelta,
+  type EchoGuard,
   type VoiceState,
 } from './domain.ts';
 import { wrapDelegation, speakableFinalText } from './delegation.ts';
@@ -23,6 +33,25 @@ import type { Inbound } from './protocol.ts';
 import type { Transport } from './transport.ts';
 
 export const STARTUP_TIMEOUT_MS = 10_000;
+
+/** Injectable timer and clock so tests drive the 100 ms level sampler without real time. */
+export type LevelClock = {
+  readonly now: () => number;
+  readonly setInterval: (callback: () => void, ms: number) => unknown;
+  readonly clearInterval: (handle: unknown) => void;
+};
+
+const systemClock: LevelClock = {
+  now: () => Date.now(),
+  setInterval: (callback, ms) => {
+    const handle = setInterval(callback, ms);
+    // The sampler must never keep the process alive.
+    handle.unref?.();
+
+    return handle;
+  },
+  clearInterval: handle => { clearInterval(handle as ReturnType<typeof setInterval>); },
+};
 
 export interface Host {
   sendDelegation(text: string): void;
@@ -40,23 +69,38 @@ export class VoiceLoop {
   private readonly pendingCallIds: string[] = [];
   private readonly seenHandoffs = new Set<string>();
   private negotiateTimer: ReturnType<typeof setTimeout> | undefined;
+  private playbackUntil = 0;
+  private playbackTimer: ReturnType<typeof setTimeout> | undefined;
+  private sampler: unknown;
+  private detached = false;
+  private micPeak = 0;
+  private speakerPeak = 0;
   constructor(
     private readonly media: Media,
     private readonly transport: Transport,
     private readonly host: Host,
     initial: VoiceState,
     private readonly interruptResponse = true,
+    private readonly echo: EchoGuard = { halfDuplex: false, tailMs: 0 },
+    private readonly hostSupportsAec = false,
+    private readonly clock: LevelClock = systemClock,
   ) {
     this.current = initial;
   }
   get state(): VoiceState { return this.current; }
   attach(): void {
+    this.detached = false;
     this.unsubEvent = this.transport.onEvent(event => this.dispatch(event));
     this.unsubCapture = this.media.onCapture(frame => this.capture(frame));
     this.unsubMediaError = this.media.onError(message => this.dispatch({ type: 'error', message, fatal: true }));
   }
   detach(): void {
+    this.detached = true;
     this.clearNegotiateTimer();
+    this.stopSampler();
+
+    if (this.playbackTimer !== undefined) clearTimeout(this.playbackTimer);
+    this.playbackTimer = undefined;
     this.unsubEvent?.();
     this.unsubCapture?.();
     this.unsubMediaError?.();
@@ -80,7 +124,13 @@ export class VoiceLoop {
   abandon(): void { this.replace(beginStop(this.current)); }
   finishStop(): void { this.replace(reset(this.current)); }
   mute(): void { this.replace(toggleMute(this.current)); }
-  typed(text: string): void { this.replace(noteTypedInput(this.current, text)); }
+  typed(text: string): void {
+    if (this.current.phase !== 'active') return;
+
+    this.replace(noteTypedInput(this.current, text));
+    this.media.clearPlayback();
+    this.stopPlaybackTracking();
+  }
   settled(text: string): void {
     if (this.current.phase !== 'active' || (!this.current.awaitingDelegation && this.pendingCallIds.length === 0)) return;
     const speakable = speakableFinalText(text);
@@ -109,7 +159,17 @@ export class VoiceLoop {
 
         return;
       case 'speech_started':
-        if (this.interruptResponse) this.media.clearPlayback();
+        this.replace(noteUserSpeech(this.current, true));
+
+        if (this.interruptResponse) {
+          if (this.current.assistantSpeaking) this.replace(noteHeard(this.current, this.clock.now()));
+          this.media.clearPlayback();
+          this.stopPlaybackTracking();
+        }
+
+        return;
+      case 'speech_stopped':
+        this.replace(noteUserSpeech(this.current, false));
 
         return;
       case 'input_transcript_delta':
@@ -117,7 +177,7 @@ export class VoiceLoop {
 
         return;
       case 'input_transcript_done':
-        this.replace(completeTranscript(this.current, 'user', event.text));
+        this.replace(noteUserSpeech(completeTranscript(this.current, 'user', event.text), false));
 
         return;
       case 'output_transcript_delta':
@@ -137,7 +197,7 @@ export class VoiceLoop {
 
         return;
       case 'handoff':
-        this.handoff(event.callId, event.input);
+        this.handoff(event.callId, event.request, event.summary);
 
         return;
       case 'error':
@@ -170,25 +230,45 @@ export class VoiceLoop {
     }
   }
   private capture(frame: Uint8Array): void {
-    if (this.current.phase !== 'active' && this.current.phase !== 'starting') return;
-
-    if (this.current.microphoneMuted) return;
+    if (!micOpen(this.current, effectiveHalfDuplex(this.echo, this.hostSupportsAec))) return;
+    this.micPeak = Math.max(this.micPeak, peakOf(frame));
     this.transport.appendAudio(frame);
   }
   private play(audio: string, sampleRate: number): void {
     if (this.current.phase !== 'active' || this.current.speakerSuppressed || !this.current.latestInputWasVoice) return;
 
     if (sampleRate !== SAMPLE_RATE) return;
-    this.media.writePlayback(Buffer.from(audio, 'base64'));
+    const bytes = Buffer.from(audio, 'base64');
+    this.media.writePlayback(bytes);
+    this.speakerPeak = Math.max(this.speakerPeak, peakOf(bytes));
+    this.trackPlayback(bytes.byteLength);
   }
-  private handoff(callId: string, input: string): void {
+  private trackPlayback(bytes: number): void {
+    const now = Date.now();
+    this.playbackUntil = Math.max(now, this.playbackUntil) + pcmDurationMs(bytes, SAMPLE_RATE);
+    this.replace(setAssistantSpeaking(this.current, true));
+
+    if (this.playbackTimer !== undefined) clearTimeout(this.playbackTimer);
+    this.playbackTimer = setTimeout(() => {
+      this.playbackTimer = undefined;
+      this.playbackUntil = 0;
+      this.replace(setAssistantSpeaking(this.current, false));
+    }, this.playbackUntil + this.echo.tailMs - now);
+  }
+  private stopPlaybackTracking(): void {
+    if (this.playbackTimer !== undefined) clearTimeout(this.playbackTimer);
+    this.playbackTimer = undefined;
+    this.playbackUntil = 0;
+    this.replace(setAssistantSpeaking(this.current, false));
+  }
+  private handoff(callId: string, request: string, summary?: string): void {
     if (callId) {
       if (this.seenHandoffs.has(callId)) return;
       this.seenHandoffs.add(callId);
     }
 
-    const transcriptDelta = this.current.transcriptRole === 'user' && this.current.transcript ? this.current.transcript : undefined;
-    const voiced = noteVoiceInput(this.current, input);
+    const heard = this.current.transcriptRole === 'user' ? this.current.transcript.trim() : '';
+    const voiced = noteVoiceInput(this.current, heard || request);
     this.replace(voiced.state);
 
     if (!voiced.maySpeak) {
@@ -198,12 +278,7 @@ export class VoiceLoop {
     }
 
     this.pendingCallIds.push(callId);
-
-    const wrapped = transcriptDelta === undefined
-      ? wrapDelegation({ input })
-      : wrapDelegation({ input, transcriptDelta });
-
-    this.host.sendDelegation(wrapped);
+    this.host.sendDelegation(wrapDelegation(summary ? { request, summary } : { request }));
   }
   private flushSpeech(): void {
     const taken = takeQueuedSpeech(this.current);
@@ -225,6 +300,7 @@ export class VoiceLoop {
       this.transport.appendSpeech(output);
     }
   }
+
   private flushTail(): void {
     if (this.current.phase !== 'active' && this.current.phase !== 'starting') return;
 
@@ -236,7 +312,7 @@ export class VoiceLoop {
     if (this.current.latestVoiceFingerprint === fingerprint(text)) return;
     const voiced = noteVoiceInput(this.current, text, 'transcript_tail_flush');
     this.replace(voiced.state);
-    this.host.sendDelegation(wrapDelegation({ input: text, source: 'transcript_tail_flush' }));
+    this.host.sendDelegation(wrapDelegation({ request: text, source: 'transcript_tail_flush' }));
   }
   private armNegotiateTimeout(timeoutMs: number): void {
     this.clearNegotiateTimer();
@@ -260,10 +336,30 @@ export class VoiceLoop {
     if (this.negotiateTimer) clearTimeout(this.negotiateTimer);
     this.negotiateTimer = undefined;
   }
+  private startSampler(): void {
+    if (this.sampler !== undefined) return;
+    this.sampler = this.clock.setInterval(() => this.sample(), LEVEL_SAMPLE_MS);
+  }
+  private stopSampler(): void {
+    if (this.sampler !== undefined) this.clock.clearInterval(this.sampler);
+    this.sampler = undefined;
+    this.micPeak = 0;
+    this.speakerPeak = 0;
+  }
+  private sample(): void {
+    const next = sampleLevels(this.current, this.micPeak, this.speakerPeak, this.clock.now());
+    this.micPeak = 0;
+    this.speakerPeak = 0;
+
+    if (next !== this.current) this.replace(next);
+  }
   private replace(next: VoiceState): void {
     this.current = next;
     this.host.setStatus(next);
     const live = next.phase === 'active' || next.phase === 'starting';
+
+    if (live && !this.detached) this.startSampler();
+    else this.stopSampler();
     this.media.setCaptureEnabled(live && !next.microphoneMuted);
   }
 }

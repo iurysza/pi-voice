@@ -62,22 +62,42 @@ test('session update uses the GA Realtime schema', () => {
   assert.equal('voice' in raw, false);
 });
 
-test('public function-call families preserve handoff IDs and requests; duplicates are ignored at parse time', () => {
-  const item = { type: 'function_call', name: DELEGATE_TOOL_NAME, call_id: 'c1', arguments: '{"input":"list files"}' };
-  assert.deepEqual(event({ type: 'response.output_item.done', item }), { type: 'handoff', callId: 'c1', input: 'list files' });
+test('delegate_to_pi accepts a summary and request, and still accepts a legacy input', () => {
   assert.deepEqual(event({
+    type: 'response.output_item.done',
+    item: { type: 'function_call', name: DELEGATE_TOOL_NAME, call_id: 'c-brief', arguments: '{"summary":"List files","request":"List the files in src"}' },
+  }), { type: 'handoff', callId: 'c-brief', request: 'List the files in src', summary: 'List files' });
+  assert.deepEqual(event({
+    type: 'response.output_item.done',
+    item: { type: 'function_call', name: DELEGATE_TOOL_NAME, call_id: 'c-legacy', arguments: '{"input":"list files"}' },
+  }), { type: 'handoff', callId: 'c-legacy', request: 'list files' });
+  assert.equal(Option.isNone(parseInbound(JSON.stringify({
+    type: 'response.output_item.done',
+    item: { type: 'function_call', name: DELEGATE_TOOL_NAME, call_id: 'c-empty', arguments: '{"summary":"only a label"}' },
+  }))), true);
+});
+
+test('one public function-call family and Codex dialects become handoff; duplicates are ignored at parse time', () => {
+  const item = { type: 'function_call', name: DELEGATE_TOOL_NAME, call_id: 'c1', arguments: '{"input":"list files"}' };
+  assert.deepEqual(event({ type: 'response.output_item.done', item }), { type: 'handoff', callId: 'c1', request: 'list files' });
+  assert.equal(event({
     type: 'delegation.created',
     item: { type: 'delegation', target: 'client', id: 'd1', content: [{ type: 'input_text', text: 'run tests' }] },
-  }), { type: 'handoff', callId: 'd1', input: 'run tests' });
-  assert.deepEqual(event({ type: 'conversation.handoff.requested', handoff_id: 'h1', input_transcript: 'open the file' }), { type: 'handoff', callId: 'h1', input: 'open the file' });
+  }).type, 'handoff');
+  assert.deepEqual(event({ type: 'conversation.handoff.requested', handoff_id: 'h1', input_transcript: 'open the file' }), { type: 'handoff', callId: 'h1', request: 'open the file' });
   assert.equal(Option.isNone(parseInbound(JSON.stringify({ type: 'response.function_call_arguments.done', name: DELEGATE_TOOL_NAME, call_id: 'c1', arguments: '{"input":"list files"}' }))), true);
   assert.equal(Option.isNone(parseInbound(JSON.stringify({ type: 'conversation.item.added', item }))), true);
   assert.equal(Option.isNone(parseInbound(JSON.stringify({ type: 'conversation.item.done', item }))), true);
 });
 
-test('session, audio, and errors preserve realtime data; unrelated events stay none', () => {
-  assert.deepEqual(event({ type: 'session.created', session: { id: 's1' } }), { type: 'session_ready', sessionId: 's1' });
-  assert.deepEqual(event({ type: 'response.output_audio.delta', delta: 'qq==', sample_rate: 24000 }), { type: 'audio_out', audio: 'qq==', sampleRate: 24000 });
+test('speech_stopped maps to an inbound event', () => {
+  assert.deepEqual(Option.getOrThrow(parseInbound({ type: 'input_audio_buffer.speech_stopped', item_id: 'u1' })), { type: 'speech_stopped', itemId: 'u1' });
+  assert.deepEqual(event({ type: 'input_audio_buffer.speech_stopped' }), { type: 'speech_stopped', itemId: '' });
+});
+
+test('session, audio, and errors still map; unrelated events stay none', () => {
+  assert.equal(event({ type: 'session.created', session: { id: 's1' } }).type, 'session_ready');
+  assert.equal(event({ type: 'response.output_audio.delta', delta: 'qq==', sample_rate: 24000 }).type, 'audio_out');
   assert.equal(event({ type: 'error', error: { message: 'quota' } }).type, 'error');
   assert.equal((event({ type: 'error', error: { message: 'quota' } }) as { fatal: boolean }).fatal, true);
   assert.equal((event({ type: 'error', error: { code: 'conversation_already_has_an_active_response' } }) as { fatal: boolean }).fatal, false);

@@ -1,0 +1,22 @@
+[package]
+name = "pi-voice-host"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Duplex audio helper for pi-voice: playback in, echo-cancelled mic out"
+rust-version = "1.91"
+
+[[bin]]
+name = "pi-voice-host"
+path = "src/main.rs"
+
+[dependencies]
+cpal = "=0.18.2"
+crossbeam-queue = "0.3.12"
+rubato = { version = "=5.0.0", default-features = false }
+serde_json = "1"
+sonora = { version = "=0.2.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "thin"

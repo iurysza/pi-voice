@@ -8,10 +8,29 @@ const HERDR_PANE_ID_PATTERN = /^[A-Za-z0-9._:-]+$/;
 
 let openOverlayCount = 0;
 
+let legacyPane: string | null | undefined;
+
 function currentHerdrPaneId(): string | null {
+  if (process.env.HC_TERMINAL_ID || process.env.HERDR_ENV !== '1') return null;
+
+  if (legacyPane !== undefined) return legacyPane;
+  legacyPane = null;
   const paneId = process.env.HERDR_PANE_ID;
 
-  return paneId && HERDR_PANE_ID_PATTERN.test(paneId) ? paneId : null;
+  if (!paneId || !HERDR_PANE_ID_PATTERN.test(paneId)) return null;
+
+  try {
+    const result = JSON.parse(execFileSync('herdr-ui', ['resolve'], {
+      encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
+    }));
+
+    if (result?.version === 1 && result.ok === true
+      && result.value?.backend === 'legacy' && result.value.pane === paneId) legacyPane = paneId;
+  } catch {
+    // An optional or missing adapter must never stop a Pi menu.
+  }
+
+  return legacyPane;
 }
 
 function reportNavigationState(paneId: string, open: boolean): void {

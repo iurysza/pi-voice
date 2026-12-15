@@ -7,9 +7,15 @@ import {
   fail,
   fingerprint,
   initialState,
+  echoTailMs,
+  micOpen,
   markBackendStarted,
   markTransportReady,
   noteTypedInput,
+  noteUserSpeech,
+  pcmDurationMs,
+  reset,
+  setAssistantSpeaking,
   noteVoiceInput,
   queueSpeech,
   requestRetry,
@@ -94,7 +100,90 @@ test('mute, retry, and failure preserve microphone preference', () => {
   assert.equal(beginStop(initialState()).phase, 'inactive');
 });
 
+test('status priority follows Codex: hearing, speaking, thinking, listening', () => {
+  const active = markTransportReady(markBackendStarted(beginStart(initialState())));
+  const hearing = noteUserSpeech(active, true);
+  assert.equal(statusPresentation(hearing)?.label, 'hearing');
+  const both = setAssistantSpeaking(hearing, true);
+  assert.equal(statusPresentation(both)?.label, 'hearing');
+  const speaking = setAssistantSpeaking(active, true);
+  assert.deepEqual(statusPresentation(speaking), { glyph: STATUS_GLYPH.speaking, label: 'speaking', role: 'success' });
+  const thinking = noteVoiceInput(active, 'do it').state;
+  assert.equal(statusPresentation(thinking)?.label, 'thinking');
+  assert.equal(statusPresentation(thinking)?.role, 'muted');
+
+  for (const state of [hearing, both, speaking, thinking]) {
+    assert.equal(statusPresentation(toggleMute(state))?.label, 'muted');
+    assert.equal(statusPresentation(noteTypedInput(state, 'typed steer'))?.label, 'typing');
+  }
+
+  assert.deepEqual(statusPresentation(active), { glyph: STATUS_GLYPH.listening, label: 'listening', role: 'accent' });
+});
+
+test('a fatal failure shows an error until the next start', () => {
+  const active = markTransportReady(markBackendStarted(beginStart(initialState())));
+  const failed = fail(active, 'boom');
+  assert.deepEqual(statusPresentation(failed), { glyph: STATUS_GLYPH.error, label: 'error', role: 'error' });
+  assert.equal(statusPresentation(reset(failed))?.label, 'error');
+  assert.equal(statusPresentation(beginStart(reset(failed)))?.label, 'connecting');
+  assert.equal(statusPresentation(reset(beginStop(active))), undefined);
+});
+
+test('half-duplex closes the mic only while the assistant speaks', () => {
+  const active = markTransportReady(markBackendStarted(beginStart(initialState())));
+  assert.equal(micOpen(active, true), true);
+  assert.equal(micOpen(noteUserSpeech(active, true), true), true);
+  const speaking = setAssistantSpeaking(active, true);
+  assert.equal(micOpen(speaking, true), false);
+  assert.equal(micOpen(speaking, false), true);
+  assert.equal(micOpen(toggleMute(active), true), false);
+  assert.equal(micOpen(toggleMute(speaking), false), false);
+  assert.equal(micOpen(initialState(), false), false);
+  assert.equal(micOpen(beginStop(active), false), false);
+  assert.equal(micOpen(beginStart(initialState()), true), true);
+});
+
+test('speaking flags change only while the phase is live', () => {
+  const starting = beginStart(initialState());
+  assert.equal(noteUserSpeech(starting, true).userSpeaking, true);
+  assert.equal(setAssistantSpeaking(starting, true).assistantSpeaking, true);
+  const active = markTransportReady(markBackendStarted(starting));
+
+  for (const state of [initialState(), beginStop(active)]) {
+    assert.equal(noteUserSpeech(state, true), state);
+    assert.equal(setAssistantSpeaking(state, true), state);
+  }
+});
+
+test('pcm duration and echo tail', () => {
+  assert.equal(pcmDurationMs(48000, 24000), 1000);
+  assert.equal(echoTailMs(150), 600);
+});
+
 test('transcripts stay within the 1KiB caption budget', () => {
   const state = applyTranscriptDelta(beginStart(initialState()), 'user', 'a'.repeat(5000));
   assert.ok(Buffer.byteLength(state.transcript, 'utf8') <= 1024);
+});
+
+test('peakOf, intensity and sampleLevels bound and dedupe', async () => {
+  const { peakOf, intensity, sampleLevels, initialState, beginStart, LEVEL_HISTORY_MAX } = await import('../src/domain.ts');
+  const pcm = Buffer.alloc(4);
+  pcm.writeInt16LE(-32767, 0);
+  pcm.writeInt16LE(100, 2);
+  assert.equal(peakOf(pcm), 1);
+  assert.equal(peakOf(new Uint8Array(0)), 0);
+  assert.equal(intensity(0), 0);
+  assert.equal(intensity(0.02), 0);
+  assert.equal(intensity(0.5), 255);
+  assert.equal(intensity(1), 255);
+  assert.equal(intensity(Number.NaN), 0);
+  let state = beginStart(initialState());
+  const quiet = sampleLevels(state, 0, 0, 0);
+  assert.equal(quiet, state);
+
+  for (let index = 0; index < 60; index += 1) state = sampleLevels(state, 0.3, index % 2 ? 0.1 : 0.4, index);
+  assert.equal(state.micHistory.length, LEVEL_HISTORY_MAX);
+  assert.equal(state.speakerHistory.length, LEVEL_HISTORY_MAX);
+  const expired = sampleLevels({ ...state, heardUntil: 10 }, 0.3, 0.4, 20);
+  assert.equal(expired.heardUntil, null);
 });

@@ -2,6 +2,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { Effect, Option, Result, Schema } from 'effect';
 import { VoiceError, atomic, decodeJson, requireValue, type Json } from './domain.ts';
 import { SAMPLE_RATE, commandSampleRate } from './media.ts';
@@ -15,6 +16,13 @@ export const DEFAULT_REALTIME_VOICE = 'marin';
 
 export const REALTIME_VOICES = ['alloy', 'ash', 'ballad', 'coral', 'echo', 'sage', 'shimmer', 'verse', 'marin', 'cedar'] as const;
 
+export const AUDIO_HOSTS = ['auto', 'helper', 'sox'] as const;
+
+export const AudioHostChoice = Schema.Literals(AUDIO_HOSTS);
+
+// ctrl+m is the Enter byte (\r) in terminals, so it must never be the default.
+export const DEFAULT_MUTE_SHORTCUT = 'alt+m';
+
 export const VoiceSettings = Schema.Struct({
   model: Schema.String,
   voice: Schema.String,
@@ -25,9 +33,13 @@ export const VoiceSettings = Schema.Struct({
   vadThreshold: Schema.Number,
   vadSilenceDurationMs: Schema.Number,
   interruptResponse: Schema.Boolean,
+  halfDuplex: Schema.Boolean,
   playbackPaddingMs: Schema.Number,
   showBackendMessages: Schema.Boolean,
   showStatusLine: Schema.Boolean,
+  audioHost: AudioHostChoice,
+  muteShortcut: Schema.String,
+  showStrip: Schema.Boolean,
   captureCommand: Schema.NullOr(Schema.Array(Schema.String)),
   playbackCommand: Schema.NullOr(Schema.Array(Schema.String)),
 });
@@ -44,9 +56,13 @@ export const DEFAULT_SETTINGS: VoiceSettings = {
   vadThreshold: 0.7,
   vadSilenceDurationMs: 700,
   interruptResponse: true,
+  halfDuplex: true,
   playbackPaddingMs: 150,
   showBackendMessages: false,
   showStatusLine: true,
+  audioHost: 'auto',
+  muteShortcut: DEFAULT_MUTE_SHORTCUT,
+  showStrip: true,
   captureCommand: null,
   playbackCommand: null,
 };
@@ -61,9 +77,13 @@ const FileSettings = Schema.Struct({
   vadThreshold: Schema.optionalKey(Schema.Unknown),
   vadSilenceDurationMs: Schema.optionalKey(Schema.Unknown),
   interruptResponse: Schema.optionalKey(Schema.Unknown),
+  halfDuplex: Schema.optionalKey(Schema.Unknown),
   playbackPaddingMs: Schema.optionalKey(Schema.Unknown),
   showBackendMessages: Schema.optionalKey(Schema.Unknown),
   showStatusLine: Schema.optionalKey(Schema.Unknown),
+  audioHost: Schema.optionalKey(Schema.Unknown),
+  muteShortcut: Schema.optionalKey(Schema.Unknown),
+  showStrip: Schema.optionalKey(Schema.Unknown),
   captureCommand: Schema.optionalKey(Schema.Array(Schema.String)),
   playbackCommand: Schema.optionalKey(Schema.Array(Schema.String)),
 });
@@ -83,6 +103,8 @@ export function parseBoundedNumber(raw: string, schema: typeof VadThreshold | ty
   return Schema.decodeUnknownOption(schema)(Number(trimmed));
 }
 
+const MuteShortcut = Schema.String.check(Schema.isNonEmpty());
+
 function audioControls(value: typeof FileSettings.Type) {
   const diagnostics: string[] = [];
 
@@ -101,9 +123,13 @@ function audioControls(value: typeof FileSettings.Type) {
       vadThreshold: read('vadThreshold', value.vadThreshold, VadThreshold, DEFAULT_SETTINGS.vadThreshold),
       vadSilenceDurationMs: read('vadSilenceDurationMs', value.vadSilenceDurationMs, VadSilence, DEFAULT_SETTINGS.vadSilenceDurationMs),
       interruptResponse: read('interruptResponse', value.interruptResponse, Schema.Boolean, DEFAULT_SETTINGS.interruptResponse),
+      halfDuplex: read('halfDuplex', value.halfDuplex, Schema.Boolean, DEFAULT_SETTINGS.halfDuplex),
       playbackPaddingMs: read('playbackPaddingMs', value.playbackPaddingMs, PlaybackPadding, DEFAULT_SETTINGS.playbackPaddingMs),
       showBackendMessages: read('showBackendMessages', value.showBackendMessages, Schema.Boolean, DEFAULT_SETTINGS.showBackendMessages),
       showStatusLine: read('showStatusLine', value.showStatusLine, Schema.Boolean, DEFAULT_SETTINGS.showStatusLine),
+      audioHost: read('audioHost', value.audioHost, AudioHostChoice, DEFAULT_SETTINGS.audioHost),
+      muteShortcut: read('muteShortcut', value.muteShortcut, MuteShortcut, DEFAULT_SETTINGS.muteShortcut),
+      showStrip: read('showStrip', value.showStrip, Schema.Boolean, DEFAULT_SETTINGS.showStrip),
     },
     diagnostics,
   };
@@ -196,9 +222,17 @@ export function settingsDiagnostics(raw: unknown): string[] {
   }).diagnostics.concat(audioControls(value).diagnostics);
 }
 
+/** True when the settings file itself contains a halfDuplex key. */
+export function hasExplicitHalfDuplex(raw: unknown): boolean {
+  const parsed = Schema.decodeUnknownOption(FileSettings)(raw);
+
+  return Option.isSome(parsed) && parsed.value.halfDuplex !== undefined;
+}
+
 export const LoadedSettings = Schema.Struct({
   path: Schema.String,
   loaded: Schema.Boolean,
+  halfDuplexExplicit: Schema.Boolean,
   settings: VoiceSettings,
   diagnostics: Schema.Array(Schema.String),
 });
@@ -215,27 +249,37 @@ export const loadSettings = Effect.fn('loadSettings')(function*(path = DEFAULT_S
     const code = Schema.decodeUnknownOption(Schema.Struct({ code: Schema.String }))(text.failure);
 
     if (Option.isSome(code) && code.value.code === 'ENOENT') {
-      return { path, loaded: false, settings: DEFAULT_SETTINGS, diagnostics: [] };
+      return { path, loaded: false, halfDuplexExplicit: false, settings: DEFAULT_SETTINGS, diagnostics: [] };
     }
 
     const message = text.failure instanceof Error ? text.failure.message : 'unknown settings error';
 
-    return { path, loaded: false, settings: DEFAULT_SETTINGS, diagnostics: [`Failed to read voice settings: ${message}`] };
+    return { path, loaded: false, halfDuplexExplicit: false, settings: DEFAULT_SETTINGS, diagnostics: [`Failed to read voice settings: ${message}`] };
   }
 
   return yield* atomic(() => {
     const json = decodeJson(Schema.Json, JSON.parse(text.success), 'Malformed voice settings JSON');
     const settings = normalizeSettings(json);
 
-    return { path, loaded: true, settings, diagnostics: settingsDiagnostics(json) };
+    return { path, loaded: true, halfDuplexExplicit: hasExplicitHalfDuplex(json), settings, diagnostics: settingsDiagnostics(json) };
   }).pipe(Effect.catch((error: VoiceError) => Effect.succeed({
     path,
     loaded: false,
+    halfDuplexExplicit: false,
     settings: DEFAULT_SETTINGS,
     diagnostics: [`Failed to read voice settings: ${error.message}`],
   })));
 });
 
+
+/** Synchronous read of the mute shortcut. Pi shortcuts must register while the extension loads. */
+export function readMuteShortcutSync(path = DEFAULT_SETTINGS_PATH): string {
+  try {
+    return normalizeSettings(JSON.parse(readFileSync(path, 'utf8'))).muteShortcut;
+  } catch {
+    return DEFAULT_SETTINGS.muteShortcut;
+  }
+}
 
 const VoicePreferences = Schema.Struct({
   voice: Schema.Literals(REALTIME_VOICES),
@@ -244,9 +288,13 @@ const VoicePreferences = Schema.Struct({
   vadThreshold: VadThreshold,
   vadSilenceDurationMs: VadSilence,
   interruptResponse: Schema.Boolean,
+  halfDuplex: Schema.Boolean,
   playbackPaddingMs: PlaybackPadding,
   showBackendMessages: Schema.Boolean,
   showStatusLine: Schema.Boolean,
+  audioHost: AudioHostChoice,
+  muteShortcut: MuteShortcut,
+  showStrip: Schema.Boolean,
 });
 
 export type VoicePreferences = typeof VoicePreferences.Type;

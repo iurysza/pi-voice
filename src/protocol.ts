@@ -12,32 +12,40 @@ export const HANDOFF_COMPLETE_ACK = 'Background agent finished. Use the precedin
 export const DELEGATE_TOOL = {
   type: 'function',
   name: DELEGATE_TOOL_NAME,
-  description: 'Hand work to the Pi coding agent. Use for any action, file work, commands, or tasks that are not a self-contained spoken answer.',
+  description: 'Hand work to the Pi coding agent. Use for any action, file work, commands, or tasks that are not a self-contained spoken answer. Send summary and request together. Do not attach a transcript.',
   parameters: {
     type: 'object',
     properties: {
-      input: { type: 'string', description: 'The user request or spoken task to execute.' },
+      summary: { type: 'string', description: 'A tiny label of the user intent for the collapsed row. Describe the actual request. Do not invent details.' },
+      request: { type: 'string', description: 'A self-contained task brief: intent, agreed choices, constraints, corrections, and necessary context. Preserve exact names and paths. Do not include the raw transcript.' },
     },
-    required: ['input'],
+    required: ['summary', 'request'],
   },
 } as const;
 
 const ToolArgs = Schema.Struct({
-  input: Schema.optionalKey(Schema.String),
+  summary: Schema.optionalKey(Schema.String),
   request: Schema.optionalKey(Schema.String),
+  input: Schema.optionalKey(Schema.String),
   task: Schema.optionalKey(Schema.String),
 });
 
 export const Inbound = Schema.Union([
   Schema.Struct({ type: Schema.Literal('session_ready'), sessionId: Schema.String }),
   Schema.Struct({ type: Schema.Literal('speech_started'), itemId: Schema.String }),
+  Schema.Struct({ type: Schema.Literal('speech_stopped'), itemId: Schema.String }),
   Schema.Struct({ type: Schema.Literal('input_transcript_delta'), delta: Schema.String }),
   Schema.Struct({ type: Schema.Literal('input_transcript_done'), text: Schema.String }),
   Schema.Struct({ type: Schema.Literal('output_transcript_delta'), delta: Schema.String }),
   Schema.Struct({ type: Schema.Literal('output_transcript_done'), text: Schema.String }),
   Schema.Struct({ type: Schema.Literal('audio_done') }),
   Schema.Struct({ type: Schema.Literal('audio_out'), audio: Schema.String, sampleRate: Schema.Number }),
-  Schema.Struct({ type: Schema.Literal('handoff'), callId: Schema.String, input: Schema.String }),
+  Schema.Struct({
+    type: Schema.Literal('handoff'),
+    callId: Schema.String,
+    request: Schema.String,
+    summary: Schema.optionalKey(Schema.String),
+  }),
   Schema.Struct({ type: Schema.Literal('error'), message: Schema.String, fatal: Schema.Boolean }),
   Schema.Struct({ type: Schema.Literal('closed'), reason: Schema.optionalKey(Schema.String) }),
 ]);
@@ -92,12 +100,22 @@ function jsonObject(value: unknown): unknown {
   catch { return { input: value }; }
 }
 
-function toolInput(raw: unknown): string | undefined {
+function toolFields(raw: unknown): { readonly request: string; readonly summary?: string } | undefined {
   const decoded = Schema.decodeUnknownOption(ToolArgs)(jsonObject(raw));
 
-  if (Option.isNone(decoded)) return Predicate.isString(raw) ? raw : undefined;
+  if (Option.isNone(decoded)) return Predicate.isString(raw) && raw.trim() ? { request: raw } : undefined;
+  const request = (decoded.value.request ?? decoded.value.input ?? decoded.value.task ?? '').trim();
 
-  return decoded.value.input ?? decoded.value.request ?? decoded.value.task;
+  if (!request) return undefined;
+  const summary = decoded.value.summary?.trim();
+
+  return summary ? { request, summary } : { request };
+}
+
+function handoffEvent(callId: string, fields: { readonly request: string; readonly summary?: string }): Inbound {
+  return fields.summary
+    ? { type: 'handoff', callId, request: fields.request, summary: fields.summary }
+    : { type: 'handoff', callId, request: fields.request };
 }
 
 function textParts(content: unknown): string {
@@ -116,21 +134,21 @@ function delegationFromItem(item: unknown): Option.Option<Inbound> {
   const call = Schema.decodeUnknownOption(FunctionCallItem)(item);
 
   if (Option.isSome(call) && call.value.name === DELEGATE_TOOL_NAME) {
-    const input = toolInput(call.value.arguments ?? call.value.input);
+    const fields = toolFields(call.value.arguments ?? call.value.input);
 
-    if (!input) return Option.none();
+    if (!fields) return Option.none();
 
-    return inbound({ type: 'handoff', callId: call.value.call_id ?? call.value.id ?? '', input });
+    return inbound(handoffEvent(call.value.call_id ?? call.value.id ?? '', fields));
   }
 
   const delegation = Schema.decodeUnknownOption(DelegationItem)(item);
 
   if (Option.isNone(delegation) || delegation.value.target !== 'client') return Option.none();
-  const input = textParts(delegation.value.content) || delegation.value.input_transcript || '';
+  const request = textParts(delegation.value.content) || delegation.value.input_transcript || '';
 
-  if (!input) return Option.none();
+  if (!request) return Option.none();
 
-  return inbound({ type: 'handoff', callId: delegation.value.id ?? '', input });
+  return inbound(handoffEvent(delegation.value.id ?? '', { request }));
 }
 
 export function sessionUpdate(input: { readonly instructions: string; readonly voice: string; readonly model?: string; readonly turnDetection?: TurnDetectionSettings }): Json {
@@ -219,6 +237,8 @@ export function parseInbound(payload: unknown): Option.Option<Inbound> {
 
   if (type === 'input_audio_buffer.speech_started') return inbound({ type: 'speech_started', itemId: value.item_id ?? '' });
 
+  if (type === 'input_audio_buffer.speech_stopped') return inbound({ type: 'speech_stopped', itemId: value.item_id ?? '' });
+
   if (type === 'conversation.item.input_audio_transcription.delta' || type === 'conversation.input_transcript.delta' || type === 'input_transcript.added') {
     const delta = value.delta ?? '';
 
@@ -252,9 +272,9 @@ export function parseInbound(payload: unknown): Option.Option<Inbound> {
   }
 
   if (type === 'conversation.handoff.requested') {
-    const input = value.input_transcript ?? '';
+    const request = value.input_transcript ?? '';
 
-    return input ? inbound({ type: 'handoff', callId: value.handoff_id ?? value.item_id ?? '', input }) : Option.none();
+    return request ? inbound(handoffEvent(value.handoff_id ?? value.item_id ?? '', { request })) : Option.none();
   }
 
   if (type === 'response.output_item.done' || type === 'delegation.created') {

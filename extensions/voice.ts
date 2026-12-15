@@ -1,18 +1,20 @@
 import { Context, Effect, Layer, Option, Redacted } from 'effect';
 import type { ExtensionAPI, ExtensionContext, Theme } from '@earendil-works/pi-coding-agent';
-import { FOOTER_STATUS_KEY, PI_VERSION, atomic, errorMessage, initialState, isError, requireValue, statusLine, statusPresentation, type StatusPresentation, type VoiceState } from '../src/domain.ts';
-import { parseDelegation, DELEGATION_CUSTOM_TYPE, isVoiceDelegationMessage, isVoiceDelegationTurn } from '../src/delegation.ts';
+import { FOOTER_STATUS_KEY, echoTailMs, errorMessage, initialState, isError, statusLine, statusPresentation, type StatusPresentation, type VoiceState } from '../src/domain.ts';
+import { delegationContentForModel, displayedReply, parseDelegation, voiceReply, DELEGATION_CUSTOM_TYPE, isVoiceDelegationMessage, isVoiceDelegationTurn } from '../src/delegation.ts';
 import { createFooterSlotRegistration } from '../src/footer-slot.ts';
+import { subscribeVoiceMenu } from '../src/menu-contribution.ts';
 import { voiceInstructions } from '../src/prompt.ts';
 import { showVoiceMenu } from '../src/voice-menu.ts';
 import { showVoiceSettings } from '../src/voice-settings-panel.ts';
-import { loadSettings, type VoiceSettings } from '../src/settings.ts';
-import { acquireFakeMedia, acquireSoxMedia, type Media } from '../src/media.ts';
+import { loadSettings, readMuteShortcutSync, type VoiceSettings } from '../src/settings.ts';
+import { stripModelFor } from '../src/strip-model.ts';
+import { stripWidget, type VoiceStripModel } from '../src/voice-strip.ts';
+import { acquireFakeMedia, acquireMedia, resolveAudioHost, type Media } from '../src/media.ts';
 import { acquireFakeTransport, acquireWebsocketTransport, type CreateSocket, type Transport } from '../src/transport.ts';
 import { NativeRuntime } from '../src/native-runtime.ts';
 import { VoiceLoop, type Host } from '../src/session.ts';
 import { extractSpeakableAssistant } from '../src/text.ts';
-import { resolveRunningPiVersion } from '../src/host-version.ts';
 import { BACKEND_ENTRY_TYPE, renderBackend, renderDelegation } from '../src/delegation-renderer.ts';
 
 export interface VoiceDependencies {
@@ -23,7 +25,6 @@ export interface VoiceDependencies {
   readonly settings?: VoiceSettings;
   readonly settingsPath?: string;
   readonly fake?: boolean;
-  readonly piVersion?: string;
 }
 
 class VoiceResources extends Context.Service<VoiceResources, { media: Media; transport: Transport; loop: VoiceLoop }>()('pi-voice/VoiceResources') {}
@@ -41,13 +42,9 @@ function statusWidget(presentation: StatusPresentation) {
   });
 }
 
-function publishStatus(ctx: ExtensionContext, state: VoiceState | undefined, showStatusLine: boolean): void {
-  const presentation = state ? statusPresentation(state) : undefined;
-  ctx.ui.setWidget(FOOTER_STATUS_KEY, presentation && showStatusLine ? statusWidget(presentation) : undefined);
-  ctx.ui.setStatus(FOOTER_STATUS_KEY, presentation ? ctx.ui.theme.fg(presentation.role, presentation.glyph) : undefined);
-}
+type Publish = (ctx: ExtensionContext, state: VoiceState | undefined) => void;
 
-function hostFor(ctx: ExtensionContext, pi: ExtensionAPI, showStatusLine: () => boolean): Host {
+function hostFor(ctx: ExtensionContext, pi: ExtensionAPI, publish: Publish): Host {
   return {
     sendDelegation(text) {
       try {
@@ -65,13 +62,15 @@ function hostFor(ctx: ExtensionContext, pi: ExtensionAPI, showStatusLine: () => 
           customType: DELEGATION_CUSTOM_TYPE,
           content: text,
           display: true,
-          details: { input: parsed.value.input, source: parsed.value.source },
+          details: parsed.value.summary
+            ? { request: parsed.value.request, summary: parsed.value.summary, source: parsed.value.source }
+            : { request: parsed.value.request, source: parsed.value.source },
         }, options);
       } catch (error) {
         ctx.ui.notify(error instanceof Error ? error.message : 'Voice handoff failed', 'error');
       }
     },
-    setStatus(state) { publishStatus(ctx, state, showStatusLine()); },
+    setStatus(state) { publish(ctx, state); },
     notify(message, level) { ctx.ui.notify(message, level); },
     endSession() { /* bound after startVoice */ },
     retryOnce() { /* bound after startVoice */ },
@@ -81,21 +80,88 @@ function hostFor(ctx: ExtensionContext, pi: ExtensionAPI, showStatusLine: () => 
 export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDependencies = {}) {
   pi.registerMessageRenderer(DELEGATION_CUSTOM_TYPE, renderDelegation);
   pi.registerEntryRenderer(BACKEND_ENTRY_TYPE, renderBackend);
-  const footerSlot = createFooterSlotRegistration(pi.events, FOOTER_STATUS_KEY, 100, 'core');
+  const footerSlot = createFooterSlotRegistration(pi.events, FOOTER_STATUS_KEY, 90, 'aux');
+  let stopMenu: (() => void) | undefined;
   let lifetime: NativeRuntime<VoiceResources> | undefined;
   let loop: VoiceLoop | undefined;
   let currentCtx: ExtensionContext | undefined;
-  const pendingSettlements: string[] = [];
+  const pendingSettlements: Array<{ owner: VoiceLoop | undefined; text: string }> = [];
   let turnIsVoice = false;
+  let turnOwner: VoiceLoop | undefined;
   let closing: Promise<void> | undefined;
   let startToken = 0;
   let startupRetryUsed = false;
   let showBackendMessages = false;
   let showStatusLine = true;
+  let showStrip = true;
+  let muteHint: string | null = null;
+  let currentModel: VoiceStripModel | undefined;
+  let stripMounted = false;
+  let requestStripRender: (() => void) | undefined;
+
+  function unmountStrip(ctx: ExtensionContext): void {
+    if (stripMounted) ctx.ui.setWidget(FOOTER_STATUS_KEY, undefined);
+    stripMounted = false;
+    requestStripRender = undefined;
+  }
+
+  function publishStatus(ctx: ExtensionContext, state: VoiceState | undefined): void {
+    const presentation = state ? statusPresentation(state) : undefined;
+    ctx.ui.setStatus(FOOTER_STATUS_KEY, presentation ? ctx.ui.theme.fg(presentation.role, presentation.glyph) : undefined);
+    currentModel = state && showStrip
+      ? stripModelFor(state, { now: Date.now(), muteHint, animations: process.env.PI_VOICE_REDUCED_MOTION !== '1', previous: currentModel })
+      : undefined;
+
+    if (presentation && showStrip && currentModel) {
+      if (!stripMounted) {
+        const inner = stripWidget(() => currentModel);
+        ctx.ui.setWidget(FOOTER_STATUS_KEY, (tui, theme) => {
+          requestStripRender = () => tui.requestRender();
+
+          return inner(tui, theme);
+        });
+        stripMounted = true;
+      } else requestStripRender?.();
+
+      return;
+    }
+
+    unmountStrip(ctx);
+    ctx.ui.setWidget(FOOTER_STATUS_KEY, presentation && showStatusLine ? statusWidget(presentation) : undefined);
+  }
+
+  function toggleMute(ctx: ExtensionContext): void {
+    if (!loop || (loop.state.phase !== 'active' && loop.state.phase !== 'starting')) {
+      ctx.ui.notify('Start voice mode before muting', 'warning');
+
+      return;
+    }
+
+    loop.mute();
+  }
+
+  function registerMuteShortcut(): void {
+    const key = dependencies.settings?.muteShortcut ?? readMuteShortcutSync(dependencies.settingsPath);
+    muteHint = key;
+
+    try {
+      // SAFETY: the key id is user text; Pi's registerShortcut throws on one it cannot parse and the catch below handles that.
+      pi.registerShortcut(key as Parameters<ExtensionAPI['registerShortcut']>[0], {
+        description: 'Mute or unmute voice mode',
+        handler: ctx => { toggleMute(ctx); },
+      });
+    } catch (error) {
+      muteHint = null;
+      console.warn(`pi-voice: could not register mute shortcut "${key}": ${error instanceof Error ? error.message : 'invalid key'}`);
+    }
+  }
+
+  registerMuteShortcut();
 
   function applyRuntimeSettings(settings: VoiceSettings): void {
     showBackendMessages = settings.showBackendMessages;
     showStatusLine = settings.showStatusLine;
+    showStrip = settings.showStrip;
   }
 
   function closeVoice(intent: 'stop' | 'abandon' = 'abandon'): Promise<void> {
@@ -106,6 +172,7 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
     lifetime = undefined;
     pendingSettlements.length = 0;
     turnIsVoice = false;
+    // Keep the in-flight turn's owner until agent_end, even across voice restarts.
     closing = (async () => {
       try {
         if (intent === 'stop') currentLoop?.requestStop();
@@ -114,7 +181,7 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
         await currentLifetime?.close();
         currentLoop?.finishStop();
 
-        if (currentCtx) publishStatus(currentCtx, undefined, showStatusLine);
+        if (currentCtx) publishStatus(currentCtx, currentLoop?.state);
       } finally {
         closing = undefined;
       }
@@ -137,7 +204,7 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
     if (token !== startToken) return;
 
     const loaded = dependencies.settings
-      ? { path: 'injected', loaded: true, settings: dependencies.settings, diagnostics: [] }
+      ? { path: 'injected', loaded: true, halfDuplexExplicit: false, settings: dependencies.settings, diagnostics: [] }
       : await Effect.runPromise(loadSettings(dependencies.settingsPath));
 
     for (const diagnostic of loaded.diagnostics) ctx.ui.notify(diagnostic, 'warning');
@@ -146,7 +213,7 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
     const instructions = voiceInstructions(settings.voiceInstructions, settings.liveInstructions);
     const fake = dependencies.fake === true || process.env.PI_VOICE_TRANSPORT === 'fake' || Boolean(dependencies.media && dependencies.transport);
     const apiKey = dependencies.apiKey ?? envKey();
-    const host = hostFor(ctx, pi, () => showStatusLine);
+    const host = hostFor(ctx, pi, publishStatus);
     host.endSession = () => { void closeVoice(); };
 
     host.retryOnce = () => {
@@ -157,46 +224,31 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
       });
     };
 
+    const audioHost = resolveAudioHost(settings.audioHost);
     const agentTurnRunning = !ctx.isIdle() || ctx.hasPendingMessages();
 
     const active = new NativeRuntime(Layer.effect(VoiceResources, Effect.gen(function* () {
-      if (!fake) {
-        yield* atomic(() => {
-          const version = dependencies.piVersion ?? resolveRunningPiVersion();
-          requireValue(version === PI_VERSION, `Pi Voice requires Pi ${PI_VERSION}; found ${version}`, 'pi-version');
-        });
-      }
+      const media = dependencies.media ?? (fake ? yield* acquireFakeMedia() : yield* acquireMedia(audioHost, { captureCommand: settings.captureCommand, playbackCommand: settings.playbackCommand, playbackPaddingMs: settings.playbackPaddingMs }));
 
-      const media = dependencies.media ?? (fake ? yield* acquireFakeMedia() : yield* acquireSoxMedia({ captureCommand: settings.captureCommand, playbackCommand: settings.playbackCommand, playbackPaddingMs: settings.playbackPaddingMs }));
+      const websocketOptions: Parameters<typeof acquireWebsocketTransport>[0] = {
+        apiKey: apiKey ?? Redacted.make(''),
+        model: settings.model,
+        voice: settings.voice,
+        instructions,
+        wsUrl: settings.wsUrl,
+        turnDetection: settings,
+      };
 
-      let transport: Transport;
+      if (dependencies.createSocket) Object.assign(websocketOptions, { createSocket: dependencies.createSocket });
 
-      if (dependencies.transport) {
-        transport = dependencies.transport;
-      } else if (fake) {
-        transport = yield* acquireFakeTransport();
-      } else if (dependencies.createSocket) {
-        transport = yield* acquireWebsocketTransport({
-          apiKey: apiKey ?? Redacted.make(''),
-          model: settings.model,
-          voice: settings.voice,
-          instructions,
-          wsUrl: settings.wsUrl,
-          turnDetection: settings,
-          createSocket: dependencies.createSocket,
-        });
-      } else {
-        transport = yield* acquireWebsocketTransport({
-          apiKey: apiKey ?? Redacted.make(''),
-          model: settings.model,
-          voice: settings.voice,
-          instructions,
-          wsUrl: settings.wsUrl,
-          turnDetection: settings,
-        });
-      }
+      const transport = dependencies.transport ?? (fake ? yield* acquireFakeTransport() : yield* acquireWebsocketTransport(websocketOptions));
 
-      const next = new VoiceLoop(media, transport, host, initialState(), settings.interruptResponse);
+      const next = new VoiceLoop(media, transport, host, initialState(), settings.interruptResponse, {
+        halfDuplex: settings.halfDuplex,
+        tailMs: echoTailMs(settings.playbackPaddingMs),
+        halfDuplexExplicit: loaded.halfDuplexExplicit,
+      }, !fake && audioHost.kind === 'helper');
+
       yield* Effect.acquireRelease(Effect.sync(() => {
         next.attach();
         next.begin({ agentTurnRunning, startupRetry: startupRetryUsed ? 'used' : 'available' });
@@ -224,7 +276,7 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
 
       loop = resources.loop;
       loop.armStartup();
-      publishStatus(ctx, loop.state, showStatusLine);
+      publishStatus(ctx, loop.state);
       void active.run(Effect.never).catch(error => {
         if (active.closed || active !== lifetime) return;
         const message = errorMessage(isError(error) ? error : new Error('Voice session failed'));
@@ -280,7 +332,7 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
           applyRuntimeSettings(loaded.settings);
         }
 
-        if (currentCtx && loop) publishStatus(currentCtx, loop.state, showStatusLine);
+        if (currentCtx && loop) publishStatus(currentCtx, loop.state);
 
         if (result.restart) {
           startupRetryUsed = false;
@@ -312,33 +364,98 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
   pi.on('session_start', async (_event, ctx) => {
     currentCtx = ctx;
     startupRetryUsed = false;
+    stopMenu?.();
+    stopMenu = subscribeVoiceMenu(pi.events);
     footerSlot.register();
     await closeVoice();
+    turnOwner = undefined;
   });
   pi.on('input', (event, ctx) => {
     currentCtx = ctx;
 
-    if (event.source !== 'interactive' || !loop || loop.state.phase !== 'active') return;
+    if (event.source !== 'interactive') return;
+
+    turnIsVoice = false;
+
+    if (!loop || loop.state.phase !== 'active') return;
+
     loop.typed(event.text);
 
     return undefined;
   });
-  pi.on('message_start', event => {
-    if (isVoiceDelegationMessage((event as { message?: unknown }).message)) turnIsVoice = true;
-  });
-  pi.on('agent_end', event => {
-    const marked = turnIsVoice || isVoiceDelegationTurn(event);
-    turnIsVoice = false;
-    const speakable = extractSpeakableAssistant(event);
+  pi.on('context', event => {
+    const offer = turnIsVoice && loop?.state.phase === 'active';
+    let lastIndex = -1;
 
-    if (marked) {
-      pendingSettlements.push(speakable ?? '');
+    event.messages.forEach((message, index) => {
+      // Pi already types these messages. Narrow its string-or-block content without decoding or dropping host fields.
+      // oxlint-disable-next-line anti-slop/no-runtime-typeof
+      if (message.role === 'custom' && message.customType === DELEGATION_CUSTOM_TYPE && typeof message.content === 'string') lastIndex = index;
+    });
+
+    let changed = false;
+
+    const messages = event.messages.map((message, index) => {
+      // oxlint-disable-next-line anti-slop/no-runtime-typeof -- Pi's typed content union needs string narrowing only
+      if (message.role !== 'custom' || message.customType !== DELEGATION_CUSTOM_TYPE || typeof message.content !== 'string') return message;
+
+      const content = delegationContentForModel(message.content, offer && index === lastIndex);
+
+      if (content === message.content) return message;
+
+      changed = true;
+
+      return { ...message, content };
+    });
+
+    return changed ? { messages } : undefined;
+  });
+  pi.on('message_start', event => {
+    if (!isVoiceDelegationMessage(event.message)) {
+      if (event.message.role === 'user') turnIsVoice = false;
 
       return;
     }
 
-    if (pendingSettlements.length === 0 || speakable === undefined) return;
-    pendingSettlements[pendingSettlements.length - 1] = speakable;
+    turnIsVoice = true;
+    turnOwner = loop;
+  });
+  pi.on('message_end', event => {
+    // The model ends voice turns with a <voice_result> block. The speech path reads it from agent_end; hide it in the transcript.
+    const message = event.message;
+
+    if (message.role !== 'assistant' || !Array.isArray(message.content)) return undefined;
+
+    let changed = false;
+
+    const content = message.content.map(part => {
+      if (part.type !== 'text' || !part.text.includes('<voice_result>')) return part;
+      changed = true;
+
+      return { ...part, text: displayedReply(part.text) };
+    });
+
+    return changed ? { message: { ...message, content } } : undefined;
+  });
+  pi.on('agent_end', event => {
+    const marked = turnIsVoice || isVoiceDelegationTurn(event);
+    const owner = turnOwner ?? loop;
+    turnIsVoice = false;
+    turnOwner = undefined;
+
+    const speakable = extractSpeakableAssistant(event);
+
+    if (marked) {
+      pendingSettlements.push({ owner, text: speakable ?? '' });
+
+      return;
+    }
+
+    const pending = pendingSettlements.at(-1);
+
+    if (!pending || speakable === undefined) return;
+
+    pending.text = speakable;
   });
   pi.on('agent_settled', (_event, ctx) => {
     currentCtx = ctx;
@@ -350,14 +467,26 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
     }
 
     while (pendingSettlements.length > 0) {
-      const speakable = pendingSettlements.shift() ?? '';
+      const pending = pendingSettlements.shift();
 
-      if (showBackendMessages && speakable) pi.appendEntry(BACKEND_ENTRY_TYPE, { text: speakable });
-      loop.settled(speakable);
+      if (!pending || pending.owner !== loop) continue;
+
+      const reply = pending.text ? voiceReply(pending.text) : undefined;
+
+      if (showBackendMessages && reply) {
+        pi.appendEntry(BACKEND_ENTRY_TYPE, reply.summary
+          ? { answer: reply.answer, summary: reply.summary, returnedToVoice: reply.returnedToVoice }
+          : { answer: reply.answer, returnedToVoice: reply.returnedToVoice });
+      }
+
+      loop.settled(reply?.returnedToVoice ? reply.answer : '');
     }
   });
   pi.on('session_shutdown', async () => {
+    stopMenu?.();
+    stopMenu = undefined;
     await closeVoice();
+    turnOwner = undefined;
     footerSlot.dispose();
     currentCtx = undefined;
   });

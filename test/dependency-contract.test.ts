@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Schema } from 'effect';
-import { PI_VERSION } from '../src/domain.ts';
 
 const Versions = Schema.Record(Schema.String, Schema.String);
 
@@ -19,22 +18,22 @@ const manifest = Schema.decodeUnknownSync(Manifest)(JSON.parse(fs.readFileSync('
 
 const lock = Schema.decodeUnknownSync(Lock)(JSON.parse(fs.readFileSync('package-lock.json', 'utf8')));
 
+const PI_DEV_VERSION = '1.10.0';
+
 function installedVersion(packagePath: string): string {
   const metadata = JSON.parse(fs.readFileSync(path.join(packagePath, 'package.json'), 'utf8'));
 
   return Schema.decodeUnknownSync(InstalledPackage)(metadata).version;
 }
 
-test('Pi runtime guard, peer pins, development pins, and installed lock entries agree on 1.7.0', () => {
-  assert.equal(PI_VERSION, '1.7.0');
-
+test(`Pi peer ranges stay open while development pins and installed lock entries agree on ${PI_DEV_VERSION}`, () => {
   for (const name of ['@earendil-works/pi-ai', '@earendil-works/pi-coding-agent', '@earendil-works/pi-tui']) {
-    assert.equal(manifest.peerDependencies[name], '1.7.0', `${name} peer pin`);
-    assert.equal(manifest.devDependencies[name], '1.7.0', `${name} development pin`);
+    assert.equal(manifest.peerDependencies[name], '>=1.0.0', `${name} peer range`);
+    assert.equal(manifest.devDependencies[name], PI_DEV_VERSION, `${name} development pin`);
     const entries = Object.entries(lock.packages).filter(([location]) => location.endsWith(`node_modules/${name}`));
 
-    assert.deepEqual(entries.map(([location, entry]) => [location, entry.version]), [[`node_modules/${name}`, '1.7.0']]);
-    assert.equal(installedVersion(`node_modules/${name}`), '1.7.0', `${name} installed version`);
+    assert.deepEqual(entries.map(([location, entry]) => [location, entry.version]), [[`node_modules/${name}`, PI_DEV_VERSION]]);
+    assert.equal(installedVersion(`node_modules/${name}`), PI_DEV_VERSION, `${name} installed version`);
   }
 });
 

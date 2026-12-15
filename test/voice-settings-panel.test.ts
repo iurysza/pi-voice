@@ -24,9 +24,13 @@ function prefs(patch: Partial<VoicePreferences> = {}): VoicePreferences {
     vadThreshold: 0.7,
     vadSilenceDurationMs: 700,
     interruptResponse: true,
+    halfDuplex: true,
     playbackPaddingMs: 150,
     showBackendMessages: false,
     showStatusLine: true,
+    audioHost: 'auto',
+    muteShortcut: 'ctrl+m',
+    showStrip: true,
     ...patch,
   };
 }
@@ -177,6 +181,24 @@ test('cancelled base-prompt editor retains the existing prompt', async t => {
   fs.writeFileSync(file, JSON.stringify({ liveInstructions: 'Original prompt' }));
   await showVoiceSettings(uiWithKeys(['o', 'a']), file);
   assert.equal((await Effect.runPromise(loadSettings(file))).settings.liveInstructions, 'Original prompt');
+});
+
+test('echo guard toggle persists and is a session field', async t => {
+  const file = scratch(t);
+  const ui = uiWithKeys(['e', 'a']);
+  const saved = await showVoiceSettings(ui, file);
+  assert.deepEqual(saved, { saved: true, restart: false });
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).halfDuplex, false);
+  assert.equal((await Effect.runPromise(loadSettings(file))).settings.halfDuplex, false);
+  assert.ok(ui.overlayFrames.some(frame => frame.join('\n').includes('Echo guard (half-duplex)')));
+
+  fs.unlinkSync(file);
+  const liveUi = uiWithKeys(['e', 'a', 'r']);
+  const restarted = await showVoiceSettings(liveUi, file, { sessionLive: true });
+  assert.deepEqual(restarted, { saved: true, restart: true });
+  assert.ok(liveUi.overlayFrames.some(frame => frame.join('\n').includes('Restart Voice?')));
+  assert.equal((await Effect.runPromise(loadSettings(file))).settings.halfDuplex, false);
+  assert.equal(liveUi.notices.at(-1), 'Voice preferences saved. Restarting.');
 });
 
 test('status line toggle saves without asking to restart', async t => {

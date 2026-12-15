@@ -1,7 +1,5 @@
 import { Effect, Option, Predicate, Schema } from 'effect';
 
-export const PI_VERSION = '1.7.0';
-
 export class VoiceError extends Schema.TaggedError<VoiceError>()('VoiceError', { code: Schema.String, message: Schema.String }) {}
 
 export function isError(error: unknown): error is Error {
@@ -56,6 +54,8 @@ export const VoiceState = Schema.Struct({
   startupRetry: StartupRetry,
   microphoneMuted: Schema.Boolean,
   speakerSuppressed: Schema.Boolean,
+  userSpeaking: Schema.Boolean,
+  assistantSpeaking: Schema.Boolean,
   inputGeneration: Schema.Number,
   latestInputWasVoice: Schema.Boolean,
   pendingTypedInput: Schema.NullOr(Schema.String),
@@ -70,11 +70,95 @@ export const VoiceState = Schema.Struct({
   agentTurnRunning: Schema.Boolean,
   awaitingDelegation: Schema.Boolean,
   failure: Schema.NullOr(Schema.String),
+  micHistory: Schema.Array(Schema.Number),
+  speakerHistory: Schema.Array(Schema.Number),
+  heardUntil: Schema.NullOr(Schema.Number),
 });
 
 export type VoiceState = typeof VoiceState.Type;
 
 export const MAX_TRANSCRIPT_BYTES = 1024;
+
+export const ECHO_TAIL_MS = 300;
+
+/** `halfDuplexExplicit` marks a user-set value; with an AEC host only an explicit `true` keeps the guard on. */
+export type EchoGuard = { readonly halfDuplex: boolean; readonly tailMs: number; readonly halfDuplexExplicit?: boolean };
+
+export function effectiveHalfDuplex(echo: EchoGuard, hostSupportsAec: boolean): boolean {
+  return hostSupportsAec ? echo.halfDuplexExplicit === true && echo.halfDuplex : echo.halfDuplex;
+}
+
+export const LEVEL_HISTORY_MAX = 40;
+
+export const LEVEL_SAMPLE_MS = 100;
+
+export const HEARD_FLASH_MS = 400;
+
+export const METER_FLOOR = 0.02;
+
+export const METER_FULL_SCALE = 0.5;
+
+/** Peak of an s16le block as 0..1: max |sample| / 32767. */
+export function peakOf(pcm: Uint8Array): number {
+  const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+  let peak = 0;
+
+  for (let offset = 0; offset + 1 < pcm.byteLength; offset += 2) {
+    const magnitude = Math.abs(view.getInt16(offset, true));
+
+    if (magnitude > peak) peak = magnitude;
+  }
+
+  return Math.min(1, peak / 32767);
+}
+
+/** Map a 0..1 peak to a 0..255 meter value. */
+export function intensity(peak: number): number {
+  const scaled = (peak - METER_FLOOR) / (METER_FULL_SCALE - METER_FLOOR) * 255;
+
+  if (!Number.isFinite(scaled)) return 0;
+
+  return Math.min(255, Math.max(0, Math.round(scaled)));
+}
+
+function pushLevel(history: readonly number[], value: number): readonly number[] {
+  return [...history, value].slice(-LEVEL_HISTORY_MAX);
+}
+
+function unchangedLevels(before: readonly number[], after: readonly number[]): boolean {
+  // A silent history shifts into an identical one; an empty start counts as silent.
+  if (after.at(-1) === 0 && before.every(value => value === 0)) return true;
+
+  return before.length === after.length && before.every((value, index) => value === after[index]);
+}
+
+/** Append one 100 ms sample. Returns the same object when nothing visible changed. */
+export function sampleLevels(state: VoiceState, micPeak: number, speakerPeak: number, now: number): VoiceState {
+  const heardUntil = state.heardUntil !== null && now < state.heardUntil ? state.heardUntil : null;
+  const micHistory = pushLevel(state.micHistory, intensity(micPeak));
+  const speakerHistory = pushLevel(state.speakerHistory, intensity(speakerPeak));
+  // A full, silent history shifts to an identical one, so the render is skipped.
+  const micSame = unchangedLevels(state.micHistory, micHistory);
+  const speakerSame = unchangedLevels(state.speakerHistory, speakerHistory);
+
+  if (micSame && speakerSame && heardUntil === state.heardUntil) return state;
+
+  return { ...state, micHistory, speakerHistory, heardUntil };
+}
+
+export function noteHeard(state: VoiceState, now: number): VoiceState {
+  if (state.phase !== 'active' && state.phase !== 'starting') return state;
+
+  return { ...state, heardUntil: now + HEARD_FLASH_MS };
+}
+
+export function pcmDurationMs(bytes: number, sampleRate: number): number {
+  return bytes / 2 / sampleRate * 1000;
+}
+
+export function echoTailMs(paddingMs: number): number {
+  return 2 * paddingMs + ECHO_TAIL_MS;
+}
 
 export function initialState(): VoiceState {
   return {
@@ -83,6 +167,8 @@ export function initialState(): VoiceState {
     startupRetry: 'available',
     microphoneMuted: false,
     speakerSuppressed: false,
+    userSpeaking: false,
+    assistantSpeaking: false,
     inputGeneration: 0,
     latestInputWasVoice: false,
     pendingTypedInput: null,
@@ -97,6 +183,9 @@ export function initialState(): VoiceState {
     agentTurnRunning: false,
     awaitingDelegation: false,
     failure: null,
+    micHistory: [],
+    speakerHistory: [],
+    heardUntil: null,
   };
 }
 
@@ -171,6 +260,7 @@ export function reset(state: VoiceState): VoiceState {
     microphoneMuted: state.microphoneMuted,
     attemptId: state.attemptId,
     startupRetry: state.startupRetry === 'waitingForStop' ? 'used' : 'available',
+    failure: state.phase === 'inactive' ? state.failure : null,
   };
 }
 
@@ -194,6 +284,23 @@ export function setSpeakerSuppressed(state: VoiceState, suppressed: boolean): Vo
   if (state.phase !== 'active' && state.phase !== 'starting') return state;
 
   return { ...state, speakerSuppressed: suppressed };
+}
+
+export function noteUserSpeech(state: VoiceState, speaking: boolean): VoiceState {
+  if (state.phase !== 'active' && state.phase !== 'starting') return state;
+
+  return { ...state, userSpeaking: speaking };
+}
+
+export function setAssistantSpeaking(state: VoiceState, speaking: boolean): VoiceState {
+  if (state.phase !== 'active' && state.phase !== 'starting') return state;
+
+  return { ...state, assistantSpeaking: speaking };
+}
+
+export function micOpen(state: VoiceState, halfDuplex: boolean): boolean {
+  return (state.phase === 'active' || state.phase === 'starting')
+    && !state.microphoneMuted && !(halfDuplex && state.assistantSpeaking);
 }
 
 export function noteTypedInput(state: VoiceState, text: string): VoiceState {
@@ -274,7 +381,7 @@ export function takeQueuedSpeech(state: VoiceState): { state: VoiceState; speech
   return { state: next, speech };
 }
 
-export type FooterIconRole = 'accent' | 'dim' | 'muted' | 'warning';
+export type FooterIconRole = 'accent' | 'dim' | 'muted' | 'warning' | 'error' | 'success';
 
 export type StatusPresentation = {
   readonly glyph: string;
@@ -282,15 +389,21 @@ export type StatusPresentation = {
   readonly role: FooterIconRole;
 };
 
-/** Nerd Font glyphs. Connecting uses Font Awesome `fa-spinner`, not Codicon loading. */
+/** Nerd Font glyphs. Connecting uses Font Awesome `fa-spinner`, not Codicon loading. New states use Font Awesome: microphone, volume-up, ellipsis-h, times. */
 export const STATUS_GLYPH = {
   listening: '\u{EC1C}',
   muted: '\u{EB24}',
   connecting: '\u{F110}',
   typing: '\u{F097B}',
+  hearing: '\u{F130}',
+  speaking: '\u{F028}',
+  thinking: '\u{F141}',
+  error: '\u{F00D}',
 } as const;
 
 export function statusPresentation(state: VoiceState): StatusPresentation | undefined {
+  if (state.phase === 'inactive' && state.failure !== null) return { glyph: STATUS_GLYPH.error, label: 'error', role: 'error' };
+
   if (state.phase === 'inactive') return undefined;
 
   if (state.phase === 'starting') return { glyph: STATUS_GLYPH.connecting, label: 'connecting', role: 'dim' };
@@ -300,6 +413,12 @@ export function statusPresentation(state: VoiceState): StatusPresentation | unde
   if (state.microphoneMuted) return { glyph: STATUS_GLYPH.muted, label: 'muted', role: 'muted' };
 
   if (state.speakerSuppressed) return { glyph: STATUS_GLYPH.typing, label: 'typing', role: 'warning' };
+
+  if (state.userSpeaking) return { glyph: STATUS_GLYPH.hearing, label: 'hearing', role: 'accent' };
+
+  if (state.assistantSpeaking) return { glyph: STATUS_GLYPH.speaking, label: 'speaking', role: 'success' };
+
+  if (state.awaitingDelegation) return { glyph: STATUS_GLYPH.thinking, label: 'thinking', role: 'muted' };
 
   return { glyph: STATUS_GLYPH.listening, label: 'listening', role: 'accent' };
 }

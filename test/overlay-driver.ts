@@ -23,7 +23,7 @@ export async function runScriptedCustom<A>(
   // SAFETY: scripted overlays only pass keybindings through to Pi UI components.
   const keybindings = getKeybindings() as never;
   const component = await factory(tui, passthroughTheme, keybindings, done);
-  const capture = () => { state.overlayFrames.push(component.render(80)); };
+  const capture = () => { state.overlayFrames.push([...component.render(80)]); };
 
   capture();
 

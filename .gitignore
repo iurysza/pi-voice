@@ -3,3 +3,4 @@ dist/
 .test-*/
 *.tgz
 .DS_Store
+host/target/

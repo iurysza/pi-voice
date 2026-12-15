@@ -48,7 +48,7 @@ test('session update uses the GA Realtime schema', () => {
   assert.deepEqual(session.output_modalities, ['audio']);
   assert.equal(session.audio.input.format.type, 'audio/pcm');
   assert.equal(session.audio.input.format.rate, 24000);
-  assert.equal(session.audio.input.transcription.model, 'whisper-1');
+  assert.equal(session.audio.input.transcription.model, 'gpt-live-transcribe');
   assert.equal(session.audio.input.turn_detection.type, 'server_vad');
   assert.equal(session.audio.output.format.type, 'audio/pcm');
   assert.equal(session.audio.output.format.rate, 24000);
@@ -127,4 +127,12 @@ test('GA session carries configured VAD threshold, silence and interruption poli
     type: 'server_vad', threshold: 0.85, prefix_padding_ms: 300, silence_duration_ms: 1100, interrupt_response: false,
   });
   assert.deepEqual(event({ type: 'response.output_audio.done' }), { type: 'audio_done' });
+});
+
+test('OpenAI auth errors never echo key fragments', () => {
+  const event = Option.getOrThrow(parseInbound({ type: 'error', error: { code: 'invalid_api_key', message: 'Incorrect API key provided: sk-abc***xyz.' } }));
+  assert.equal(event.type, 'error');
+  assert.equal(event.type === 'error' && event.fatal, true);
+  assert.doesNotMatch(event.type === 'error' ? event.message : '', /sk-|\*\*\*/);
+  assert.match(event.type === 'error' ? event.message : '', /OPENAI_API_KEY/);
 });

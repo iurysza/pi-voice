@@ -7,6 +7,9 @@ export type TurnDetectionSettings = Pick<VoiceSettings, 'vadThreshold' | 'vadSil
 
 export const DELEGATE_TOOL_NAME = 'delegate_to_pi';
 
+// OpenAI's recommended live transcription model. gpt-4o-transcribe is deprecated (shutdown 2027-02-26).
+export const OPENAI_TRANSCRIPTION_MODEL = 'gpt-live-transcribe';
+
 export const HANDOFF_COMPLETE_ACK = 'Background agent finished. Use the preceding [BACKEND] messages as the result.';
 
 export const DELEGATE_TOOL = {
@@ -34,6 +37,8 @@ export const Inbound = Schema.Union([
   Schema.Struct({ type: Schema.Literal('session_ready'), sessionId: Schema.String }),
   Schema.Struct({ type: Schema.Literal('speech_started'), itemId: Schema.String }),
   Schema.Struct({ type: Schema.Literal('speech_stopped'), itemId: Schema.String }),
+  // The provider cut its own reply short (barge-in). Gemini sends this instead of a VAD start.
+  Schema.Struct({ type: Schema.Literal('interrupted') }),
   Schema.Struct({ type: Schema.Literal('input_transcript_delta'), delta: Schema.String }),
   Schema.Struct({ type: Schema.Literal('input_transcript_done'), text: Schema.String }),
   Schema.Struct({ type: Schema.Literal('output_transcript_delta'), delta: Schema.String }),
@@ -162,7 +167,7 @@ export function sessionUpdate(input: { readonly instructions: string; readonly v
     audio: {
       input: {
         format: pcm,
-        transcription: { model: 'whisper-1' },
+        transcription: { model: OPENAI_TRANSCRIPTION_MODEL },
         turn_detection: {
           type: 'server_vad',
           threshold: detection.vadThreshold,
@@ -294,7 +299,10 @@ export function parseInbound(payload: unknown): Option.Option<Inbound> {
       if (Option.isSome(detail)) {
         const code = detail.value.code ?? '';
         const text = detail.value.message ?? '';
-        message = text || code || 'realtime error';
+        // OpenAI echoes a masked key fragment in auth errors; never pass it on.
+        message = code === 'invalid_api_key' || /incorrect api key/i.test(text)
+          ? 'OpenAI rejected OPENAI_API_KEY. Check the key in your environment.'
+          : text || code || 'realtime error';
 
         return inbound({ type: 'error', message, fatal: isFatalRealtimeError(`${code} ${text}`) });
       }

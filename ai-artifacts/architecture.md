@@ -19,7 +19,7 @@ flowchart LR
     Pi[Pi agent]
   end
 
-  Realtime[OpenAI Realtime]
+  Realtime[OpenAI Realtime or Gemini Live]
 
   User -->|speech| Capture
   Capture -->|24 kHz PCM| Session
@@ -39,7 +39,7 @@ flowchart TB
   Extension[Extension integration<br/>extensions/voice.ts]
   Coordinator[Session coordinator<br/>src/session.ts + src/domain.ts]
   Media[Media port<br/>src/media.ts]
-  Transport[Transport port<br/>src/transport.ts]
+  Transport[Transport port<br/>src/transport.ts, src/gemini-transport.ts]
   Protocol[Realtime protocol<br/>src/protocol.ts]
   Delegation[Delegation boundary<br/>src/delegation.ts]
   Config[Settings and prompt<br/>src/settings.ts + src/prompt.ts]
@@ -59,7 +59,8 @@ flowchart TB
 | Session coordinator | State transitions, capture and playback gates, delegation sequencing | Pi UI rendering or WebSocket details |
 | Media port | Microphone frames, player writes, SoX process lifetime | Speech detection or conversation state |
 | Transport port | WebSocket lifetime, outbound queue, typed inbound events | Pi turns or terminal UI |
-| Realtime protocol | OpenAI event shapes, tool registration, audio and result messages | Network I/O |
+| Realtime protocol | OpenAI event shapes (`src/protocol.ts`), Gemini Live messages and the 24→16 kHz downsampler (`src/gemini.ts`), tool registration, audio and result messages. Both decode to the same `Inbound` events. | Network I/O |
+| Provider selection | `src/providers.ts` and `resolveSession` in `src/settings.ts`: provider, model, voice and endpoint per session, with cross-provider fallbacks | Credentials (read from env at start) |
 | Delegation boundary | Visible request wrapper and safe result filter | Coding work |
 | Settings and prompt | Defaults, validation, persistence, live-model instructions | API credentials |
 
@@ -147,7 +148,7 @@ A failure resets the lifecycle to `inactive` and stores a message for the host t
 
 - Pi Voice reads `OPENAI_API_KEY` from the process environment. It redacts the value inside the Effect runtime and never writes it to settings.
 - `~/.config/pi-voice/settings.json` contains preferences only. The settings writer refuses credential-bearing, malformed, or symbolic-link files.
-- Microphone audio and conversation text cross the OpenAI Realtime boundary.
+- Microphone audio and conversation text cross the provider boundary (OpenAI Realtime or Gemini Live). Gemini auth uses the `x-goog-api-key` header so the key never appears in a URL or log.
 - Delegations enter the Pi transcript as visible `pi-voice.delegation` messages.
 - Pi results return to the live model only when `speakableFinalText()` accepts them. Empty text, private analysis, private commentary, and results over the token limit are not spoken.
 - A deliberate stop can flush unfinished user speech as a final delegation. A restart abandons unfinished speech to avoid creating an unintended Pi turn.

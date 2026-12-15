@@ -172,6 +172,12 @@ export class VoiceLoop {
         this.replace(noteUserSpeech(this.current, false));
 
         return;
+      case 'interrupted':
+        if (this.current.assistantSpeaking) this.replace(noteHeard(this.current, this.clock.now()));
+        this.media.clearPlayback();
+        this.stopPlaybackTracking();
+
+        return;
       case 'input_transcript_delta':
         this.replace(applyTranscriptDelta(this.current, 'user', event.delta));
 

@@ -3,17 +3,19 @@ import { ActionMenu, type ActionItem } from './action-menu.ts';
 import { OVERLAY_FOOTER, PromptOverlay, presentOverlay, type OverlayUi } from './overlay.ts';
 import {
   AUDIO_HOSTS,
-  DEFAULT_REALTIME_VOICE,
   DEFAULT_SETTINGS_PATH,
+  PROVIDER_CHOICES,
   PlaybackPadding,
-  REALTIME_VOICES,
   VadSilence,
   VadThreshold,
   loadSettings,
   parseBoundedNumber,
   saveVoicePreferences,
+  resolveSession,
+  type ProviderSetting,
   type VoiceSettings,
 } from './settings.ts';
+import { PROVIDER_PROFILES } from './providers.ts';
 import { resolveAudioHost } from './media.ts';
 import { effectiveLiveInstructions, storedLiveInstructions } from './prompt.ts';
 
@@ -29,7 +31,7 @@ type SettingsUi = OverlayUi & {
   notify(message: string, level?: 'info' | 'warning' | 'error'): void;
 };
 
-type PanelAction = 'info' | 'voice' | 'style' | 'instructions' | 'prompt' | 'threshold' | 'silence' | 'interrupt' | 'echo' | 'padding' | 'backend' | 'statusLine' | 'strip' | 'audioHost' | 'shortcut' | 'save';
+type PanelAction = 'info' | 'provider' | 'voice' | 'style' | 'instructions' | 'prompt' | 'threshold' | 'silence' | 'interrupt' | 'echo' | 'padding' | 'backend' | 'statusLine' | 'strip' | 'audioHost' | 'shortcut' | 'save';
 
 export type VoiceSettingsResult = {
   readonly saved: boolean;
@@ -119,7 +121,8 @@ async function pickNumber(
 }
 
 type Draft = {
-  voice: typeof REALTIME_VOICES[number];
+  provider: ProviderSetting;
+  voice: string;
   liveInstructions: string;
   voiceInstructions: string;
   vadThreshold: number;
@@ -135,10 +138,9 @@ type Draft = {
 };
 
 function draftFrom(settings: VoiceSettings): Draft {
-  const voice = REALTIME_VOICES.find(value => value === settings.voice) ?? DEFAULT_REALTIME_VOICE;
-
   return {
-    voice,
+    provider: settings.provider,
+    voice: settings.voice,
     liveInstructions: storedLiveInstructions(settings.liveInstructions),
     voiceInstructions: settings.voiceInstructions,
     vadThreshold: settings.vadThreshold,
@@ -154,8 +156,22 @@ function draftFrom(settings: VoiceSettings): Draft {
   };
 }
 
+function providerLabel(choice: ProviderSetting): string {
+  return choice === 'auto' ? 'Auto' : PROVIDER_PROFILES[choice].label;
+}
+
+// Minimal settings view so the panel shows what a session would actually use.
+function draftSettings(draft: Draft): Pick<VoiceSettings, 'provider' | 'model' | 'voice' | 'wsUrl'> {
+  return { provider: draft.provider, model: '', voice: draft.voice, wsUrl: '' };
+}
+
+function effectiveVoice(draft: Draft): string {
+  return resolveSession(draftSettings(draft)).voice;
+}
+
 function sessionFieldsChanged(draft: Draft, original: Draft): boolean {
-  return draft.voice !== original.voice
+  return draft.provider !== original.provider
+    || draft.voice !== original.voice
     || draft.liveInstructions !== original.liveInstructions
     || draft.voiceInstructions !== original.voiceInstructions
     || draft.vadThreshold !== original.vadThreshold
@@ -198,7 +214,8 @@ export async function showVoiceSettings(
 
   for (;;) {
     const action = await menu<PanelAction>(ui, 'Voice settings', [
-      { key: 'v', label: 'Voice', description: titleCase(draft.voice), value: 'voice' },
+      { key: 'g', label: 'Provider', description: providerLabel(draft.provider), value: 'provider' },
+      { key: 'v', label: 'Voice', description: titleCase(effectiveVoice(draft)), value: 'voice' },
       { key: 's', label: 'Speaking style', description: styleLabel(draft.voiceInstructions), value: 'style' },
       { key: 'i', label: 'Custom instructions', description: draft.voiceInstructions ? 'Edit…' : '', value: 'instructions' },
       { key: 'o', label: 'Base prompt', description: promptLabel(draft.liveInstructions), value: 'prompt' },
@@ -257,11 +274,26 @@ export async function showVoiceSettings(
       continue;
     }
 
+    if (action === 'provider') {
+      const picked = await menu<ProviderSetting>(ui, 'Voice › Provider', PROVIDER_CHOICES.map((choice, index) => ({
+        key: String(index + 1),
+        label: providerLabel(choice),
+        description: choice === draft.provider ? 'current' : choice === 'auto' ? 'Gemini when GEMINI_API_KEY is set, else OpenAI' : `needs ${PROVIDER_PROFILES[choice].envKey}`,
+        value: choice,
+      })), { subtitle: 'API keys come from the environment only' });
+
+      if (picked) draft.provider = picked;
+      continue;
+    }
+
     if (action === 'voice') {
-      const picked = await menu(ui, 'Voice › Base voice', REALTIME_VOICES.map((voice, index) => ({
+      const provider = resolveSession(draftSettings(draft)).provider;
+      const current = effectiveVoice(draft);
+
+      const picked = await menu(ui, `Voice › ${PROVIDER_PROFILES[provider].label} voice`, PROVIDER_PROFILES[provider].voices.map((voice, index) => ({
         key: String.fromCharCode(97 + index),
         label: titleCase(voice),
-        description: voice === draft.voice ? 'current' : '',
+        description: voice === current ? 'current' : '',
         value: voice,
       })), { subtitle: 'Accent and age are guidance, not guarantees' });
 

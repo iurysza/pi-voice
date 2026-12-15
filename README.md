@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/iurysza/pi-voice/actions/workflows/ci.yml"><img src="https://github.com/iurysza/pi-voice/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-3b82f6" alt="MIT licence"></a>
-  <a href="https://github.com/badlogic/pi-mono"><img src="https://img.shields.io/badge/Pi-1.7.0-7c3aed" alt="Pi 1.7.0"></a>
+  <a href="https://github.com/badlogic/pi-mono"><img src="https://img.shields.io/badge/Pi-1.10.0-7c3aed" alt="Pi 1.10.0"></a>
   <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-2563eb" alt="macOS and Linux">
 </p>
 
@@ -27,7 +27,7 @@ The idea follows [this short post](https://x.com/IurySza/status/2101016432406577
 
 ## Install
 
-You need Pi `1.7.0`, Node `22.19.0` or later, [SoX](https://sox.sourceforge.net/) with `rec` and `play` on `PATH`, and an OpenAI API key with Realtime access.
+You need Pi `0.85.1`, Node `22.19.0` or later, [SoX](https://sox.sourceforge.net/) with `rec` and `play` on `PATH`, and an OpenAI API key with Realtime access.
 
 Install a tagged release as a Pi Git package:
 
@@ -35,14 +35,15 @@ Install a tagged release as a Pi Git package:
 pi install git:github.com/iurysza/pi-voice@v0.1.0
 ```
 
-Set the key only in the shell that starts Pi:
+Pi Voice works with OpenAI Realtime (`gpt-realtime-2.1`) or Google Gemini Live (`gemini-4-live`). Set the key for the provider you want, only in the shell that starts Pi:
 
 ```sh
-export OPENAI_API_KEY=[REDACTED]
+export OPENAI_API_KEY=...   # OpenAI Realtime
+export GEMINI_API_KEY=...   # Gemini Live (GOOGLE_API_KEY also works)
 pi
 ```
 
-Then run `/voice` in Pi. Use `/voice start` and `/voice stop` for direct control.
+Then run `/voice` in Pi. Use `/voice start` and `/voice stop` for direct control. With the default `"provider": "auto"`, Pi Voice uses Gemini when `GEMINI_API_KEY` or `GOOGLE_API_KEY` is set, otherwise OpenAI.
 
 ## Use headphones
 
@@ -76,6 +77,8 @@ Pi Voice only speaks user-facing results. Private reasoning, tool output, failed
 | --- | --- |
 | `/voice` | Open the voice menu. |
 | `/voice start` | Start listening and speaking. |
+| `/voice start openai` or `/voice start gemini` | Start with that provider for this Pi session. |
+| `/voice provider auto\|openai\|gemini` | Save the default provider. With no argument, show what the next session uses. |
 | `/voice stop` | Stop Voice. Leftover spoken text is submitted as a final coding request. |
 | `/voice mute` | Release the microphone without ending the session. |
 | `/voice settings` | Change voice, speaking style, base prompt, VAD, interruption, playback, and display settings. |
@@ -88,6 +91,8 @@ Use `/voice settings` to change options in Pi. You can also create `~/.config/pi
 
 ```json
 {
+  "provider": "auto",
+  "model": "",
   "voice": "marin",
   "voiceInstructions": "Warm, concise, and conversational.",
   "liveInstructions": "",
@@ -102,14 +107,16 @@ Use `/voice settings` to change options in Pi. You can also create `~/.config/pi
 
 `liveInstructions` replaces the live model's base prompt. `voiceInstructions` adds speaking-style guidance. Higher `vadThreshold` values require louder speech. `vadSilenceDurationMs` controls how long a pause ends your turn. `interruptResponse` lets you cut off a response by speaking. `playbackPaddingMs` adds silence around a reply to reduce clipped audio.
 
-Pi Voice reads the API key only from `OPENAI_API_KEY`; never add credentials to the settings file.
+`provider` is `auto`, `openai` or `gemini`. Leave `model` and `voice` empty to use each provider's default (`gpt-realtime-2.1` with `marin`, `gemini-4-live` with `Aoede`). `gpt-realtime-2.1-mini` and other model ids also work. A voice or model from the other provider maps to the closest preset and Pi Voice tells you.
+
+Pi Voice reads keys only from `OPENAI_API_KEY`, `GEMINI_API_KEY` or `GOOGLE_API_KEY`. It refuses to save credentials in the settings file. The Gemini key goes in a request header, never in the URL.
 
 ## Limits and costs
 
-- Audio is pcm16 at 24 kHz.
+- Audio is pcm16 at 24 kHz. Gemini takes 16 kHz input, so Pi Voice downsamples microphone audio for it.
 - SoX capture and playback are portable but less responsive than WebRTC clients.
 - There is no acoustic echo cancellation. Use headphones to prevent feedback.
-- OpenAI bills Realtime audio and transcription usage. Pi coding turns use your selected Pi provider separately.
+- OpenAI bills Realtime audio and transcription (`gpt-live-transcribe`) usage; Google bills Gemini Live usage. Pi coding turns use your selected Pi provider separately.
 
 ## Architecture
 

@@ -26,7 +26,7 @@ export interface FakeTransport extends Transport {
 export interface HeaderSocket {
   send(data: string): void;
   close(): void;
-  on?(event: string, listener: (value?: unknown) => void): void;
+  on?(event: string, listener: (value?: unknown, extra?: unknown) => void): void;
   addEventListener?(event: string, listener: (event: { data?: unknown }) => void): void;
 }
 
@@ -77,7 +77,7 @@ function encodeAudio(buffer: Uint8Array | string): string {
   return typeof buffer === 'string' ? buffer : Buffer.from(buffer).toString('base64');
 }
 
-const loadWebSocket = Effect.fn('loadWebSocket')(function*() {
+export const loadWebSocket = Effect.fn('loadWebSocket')(function*() {
   const specifier = 'ws';
 
   const loaded = yield* Effect.tryPromise({
@@ -94,7 +94,7 @@ const loadWebSocket = Effect.fn('loadWebSocket')(function*() {
   });
 });
 
-function bind(socket: HeaderSocket, event: string, listener: (value: unknown) => void): void {
+export function bind(socket: HeaderSocket, event: string, listener: (value: unknown, extra?: unknown) => void): void {
   if (socket.on) socket.on(event, listener);
   else socket.addEventListener?.(event, listener);
 }
@@ -228,7 +228,7 @@ export function createWebsocketTransport(options: {
   return transport;
 }
 
-function PredicateStringData(value: unknown): unknown {
+export function PredicateStringData(value: unknown): unknown {
   if (typeof value === 'string' || Buffer.isBuffer(value)) return value.toString();
 
   if (value && typeof value === 'object' && 'data' in value) return (value as { data: unknown }).data;
@@ -252,7 +252,7 @@ export const acquireWebsocketTransport = Effect.fn('acquireWebsocketTransport')(
   readonly turnDetection?: TurnDetectionSettings;
   readonly createSocket?: CreateSocket;
 }) {
-  yield* atomic(() => { requireValue(Redacted.value(options.apiKey).trim(), 'Voice requires OPENAI_API_KEY in the environment.', 'missing-key'); });
+  yield* atomic(() => { requireValue(Redacted.value(options.apiKey).trim(), 'OpenAI voice needs OPENAI_API_KEY in the environment.', 'missing-key'); });
   const createSocket = options.createSocket ?? (yield* loadWebSocket());
   const transport = createWebsocketTransport({ ...options, createSocket });
   yield* Effect.acquireRelease(Effect.succeed(transport), resource => Effect.promise(() => resource.close()));

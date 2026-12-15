@@ -7,14 +7,21 @@ import { Effect, Option, Result, Schema } from 'effect';
 import { VoiceError, atomic, decodeJson, requireValue, type Json } from './domain.ts';
 import { SAMPLE_RATE, commandSampleRate } from './media.ts';
 import { storedLiveInstructions } from './prompt.ts';
+import { PROVIDERS, PROVIDER_PROFILES, defaultProvider, knownVoice, modelFor, voiceFor, type Provider } from './providers.ts';
 
 export const DEFAULT_SETTINGS_PATH = join(homedir(), '.config/pi-voice/settings.json');
 
-export const DEFAULT_WS_URL = 'wss://api.openai.com/v1/realtime';
+export const DEFAULT_WS_URL = PROVIDER_PROFILES.openai.wsUrl;
 
-export const DEFAULT_REALTIME_VOICE = 'marin';
+export const PROVIDER_CHOICES = ['auto', ...PROVIDERS] as const;
 
-export const REALTIME_VOICES = ['alloy', 'ash', 'ballad', 'coral', 'echo', 'sage', 'shimmer', 'verse', 'marin', 'cedar'] as const;
+export const ProviderSetting = Schema.Literals(PROVIDER_CHOICES);
+
+export type ProviderSetting = typeof ProviderSetting.Type;
+
+export const DEFAULT_REALTIME_VOICE = PROVIDER_PROFILES.openai.defaultVoice;
+
+export { OPENAI_VOICES as REALTIME_VOICES } from './providers.ts';
 
 export const AUDIO_HOSTS = ['auto', 'helper', 'sox'] as const;
 
@@ -24,6 +31,8 @@ export const AudioHostChoice = Schema.Literals(AUDIO_HOSTS);
 export const DEFAULT_MUTE_SHORTCUT = 'alt+m';
 
 export const VoiceSettings = Schema.Struct({
+  provider: ProviderSetting,
+  /** Empty means the provider's default model. */
   model: Schema.String,
   voice: Schema.String,
   liveInstructions: Schema.String,
@@ -47,11 +56,12 @@ export const VoiceSettings = Schema.Struct({
 export type VoiceSettings = typeof VoiceSettings.Type;
 
 export const DEFAULT_SETTINGS: VoiceSettings = {
-  model: 'gpt-realtime',
-  voice: DEFAULT_REALTIME_VOICE,
+  provider: 'auto',
+  model: '',
+  voice: '',
   liveInstructions: '',
   voiceInstructions: '',
-  wsUrl: DEFAULT_WS_URL,
+  wsUrl: '',
   sampleRate: SAMPLE_RATE,
   vadThreshold: 0.7,
   vadSilenceDurationMs: 700,
@@ -68,6 +78,7 @@ export const DEFAULT_SETTINGS: VoiceSettings = {
 };
 
 const FileSettings = Schema.Struct({
+  provider: Schema.optionalKey(Schema.Unknown),
   model: Schema.optionalKey(Schema.String),
   voice: Schema.optionalKey(Schema.String),
   liveInstructions: Schema.optionalKey(Schema.String),
@@ -135,49 +146,88 @@ function audioControls(value: typeof FileSettings.Type) {
   };
 }
 
-function nonempty(value: string | undefined, fallback: string): string {
-  const trimmed = value?.trim();
+function providerSetting(raw: unknown): ProviderSetting {
+  const decoded = Schema.decodeUnknownOption(ProviderSetting)(raw);
 
-  return trimmed ? trimmed : fallback;
+  return Option.isSome(decoded) ? decoded.value : DEFAULT_SETTINGS.provider;
 }
 
 function loopback(hostname: string): boolean {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
 }
 
+const PROVIDER_HOSTS = new Set(PROVIDERS.map(provider => PROVIDER_PROFILES[provider].wsHost));
+
+/** Empty means the provider default. Only provider hosts (or loopback for tests and proxies) are accepted. */
 export function canonicalizeWsUrl(raw: string): { url: string; diagnostics: string[] } {
+  if (!raw.trim()) return { url: '', diagnostics: [] };
+
   try {
     const parsed = new URL(raw);
 
-    if (parsed.protocol === 'wss:') {
-      if (parsed.hostname === 'api.openai.com') return { url: parsed.toString(), diagnostics: [] };
+    if (parsed.searchParams.has('key')) return { url: '', diagnostics: ['Voice websocket URL must not carry an API key. Using the provider default.'] };
 
-      return { url: DEFAULT_WS_URL, diagnostics: [`Voice websocket host ${parsed.hostname} is not api.openai.com. Using ${DEFAULT_WS_URL}.`] };
+    if (parsed.protocol === 'wss:') {
+      if (PROVIDER_HOSTS.has(parsed.hostname)) return { url: parsed.toString(), diagnostics: [] };
+
+      return { url: '', diagnostics: [`Voice websocket host ${parsed.hostname} is not a known provider. Using the provider default.`] };
     }
 
     if (parsed.protocol === 'ws:' && loopback(parsed.hostname)) return { url: parsed.toString(), diagnostics: [] };
 
-    return { url: DEFAULT_WS_URL, diagnostics: [`Voice websocket URL must be wss:// (or ws:// on localhost). Using ${DEFAULT_WS_URL}.`] };
+    return { url: '', diagnostics: ['Voice websocket URL must be wss:// (or ws:// on localhost). Using the provider default.'] };
   } catch {
-    return { url: DEFAULT_WS_URL, diagnostics: [`Voice websocket URL is invalid. Using ${DEFAULT_WS_URL}.`] };
+    return { url: '', diagnostics: ['Voice websocket URL is invalid. Using the provider default.'] };
   }
+}
+
+export type ResolvedSession = {
+  readonly provider: Provider;
+  readonly model: string;
+  readonly voice: string;
+  readonly wsUrl: string;
+  readonly notes: readonly string[];
+};
+
+/** Pick the provider, model, voice and endpoint for one session. `override` comes from `/voice start <provider>`. */
+export function resolveSession(settings: Pick<VoiceSettings, 'provider' | 'model' | 'voice' | 'wsUrl'>, override?: Provider, env: Readonly<Record<string, string | undefined>> = process.env): ResolvedSession {
+  const provider = override ?? (settings.provider === 'auto' ? defaultProvider(env) : settings.provider);
+  const profile = PROVIDER_PROFILES[provider];
+  const notes: string[] = [];
+  const model = modelFor(provider, settings.model);
+
+  if (model.foreign) notes.push(`Model ${settings.model} is not a ${profile.label} model. Using ${model.model}.`);
+  const voice = settings.voice ? voiceFor(provider, settings.voice) : { voice: profile.defaultVoice, mapped: 'same' as const };
+
+  if (voice.mapped !== 'same') notes.push(`Voice ${settings.voice} is not a ${profile.label} voice. Using ${voice.voice}.`);
+  let wsUrl = profile.wsUrl;
+
+  if (settings.wsUrl) {
+    const host = new URL(settings.wsUrl).hostname;
+    const matches = host === profile.wsHost || loopback(host);
+
+    if (matches) wsUrl = settings.wsUrl;
+    else notes.push(`Voice websocket ${host} does not serve ${profile.label}. Using ${profile.wsHost}.`);
+  }
+
+  return { provider, model: model.model, voice: voice.voice, wsUrl, notes };
 }
 
 export function canonicalizeSettings(input: VoiceSettings): { settings: VoiceSettings; diagnostics: string[] } {
   const diagnostics: string[] = [];
-  const voice = REALTIME_VOICES.includes(input.voice as typeof REALTIME_VOICES[number]) ? input.voice : DEFAULT_REALTIME_VOICE;
+  const voice = !input.voice || knownVoice('openai', input.voice) || knownVoice('gemini', input.voice) ? input.voice : '';
 
-  if (voice !== input.voice) diagnostics.push(`Voice "${input.voice}" is not a public Realtime voice. Using ${DEFAULT_REALTIME_VOICE}.`);
+  if (voice !== input.voice) diagnostics.push(`Voice "${input.voice}" is not a known OpenAI or Gemini voice. Using the provider default.`);
   const sampleRate = input.sampleRate === SAMPLE_RATE ? input.sampleRate : SAMPLE_RATE;
 
-  if (sampleRate !== input.sampleRate) diagnostics.push(`Realtime PCM is 24 kHz only. Ignoring sampleRate ${input.sampleRate}.`);
+  if (sampleRate !== input.sampleRate) diagnostics.push(`Voice audio is 24 kHz only. Ignoring sampleRate ${input.sampleRate}.`);
   const ws = canonicalizeWsUrl(input.wsUrl);
   diagnostics.push(...ws.diagnostics);
 
   for (const [label, command] of [['capture', input.captureCommand], ['playback', input.playbackCommand]] as const) {
     const rate = commandSampleRate(command);
 
-    if (rate && rate !== String(SAMPLE_RATE)) diagnostics.push(`Voice ${label} uses sample rate ${rate}; Realtime PCM is ${SAMPLE_RATE} Hz.`);
+    if (rate && rate !== String(SAMPLE_RATE)) diagnostics.push(`Voice ${label} uses sample rate ${rate}; voice audio is ${SAMPLE_RATE} Hz.`);
   }
 
   return {
@@ -192,11 +242,12 @@ export function normalizeSettings(raw: unknown): VoiceSettings {
   const sampleRate = value.sampleRate !== undefined && Number.isFinite(value.sampleRate) && value.sampleRate > 0 ? value.sampleRate : DEFAULT_SETTINGS.sampleRate;
 
   return canonicalizeSettings({
-    model: nonempty(value.model, DEFAULT_SETTINGS.model),
-    voice: nonempty(value.voice, DEFAULT_SETTINGS.voice),
+    provider: providerSetting(value.provider),
+    model: value.model?.trim() ?? DEFAULT_SETTINGS.model,
+    voice: value.voice?.trim() ?? DEFAULT_SETTINGS.voice,
     liveInstructions: storedLiveInstructions(value.liveInstructions ?? DEFAULT_SETTINGS.liveInstructions),
     voiceInstructions: value.voiceInstructions?.trim() ?? DEFAULT_SETTINGS.voiceInstructions,
-    wsUrl: nonempty(value.wsUrl, DEFAULT_SETTINGS.wsUrl),
+    wsUrl: value.wsUrl?.trim() ?? DEFAULT_SETTINGS.wsUrl,
     sampleRate,
     ...audioControls(value).settings,
     captureCommand: value.captureCommand ?? null,
@@ -210,16 +261,17 @@ export function settingsDiagnostics(raw: unknown): string[] {
   const sampleRate = value.sampleRate !== undefined && Number.isFinite(value.sampleRate) && value.sampleRate > 0 ? value.sampleRate : DEFAULT_SETTINGS.sampleRate;
 
   return canonicalizeSettings({
-    model: nonempty(value.model, DEFAULT_SETTINGS.model),
-    voice: nonempty(value.voice, DEFAULT_SETTINGS.voice),
+    provider: providerSetting(value.provider),
+    model: value.model?.trim() ?? DEFAULT_SETTINGS.model,
+    voice: value.voice?.trim() ?? DEFAULT_SETTINGS.voice,
     liveInstructions: storedLiveInstructions(value.liveInstructions ?? DEFAULT_SETTINGS.liveInstructions),
     voiceInstructions: value.voiceInstructions?.trim() ?? DEFAULT_SETTINGS.voiceInstructions,
-    wsUrl: nonempty(value.wsUrl, DEFAULT_SETTINGS.wsUrl),
+    wsUrl: value.wsUrl?.trim() ?? DEFAULT_SETTINGS.wsUrl,
     sampleRate,
     ...audioControls(value).settings,
     captureCommand: value.captureCommand ?? null,
     playbackCommand: value.playbackCommand ?? null,
-  }).diagnostics.concat(audioControls(value).diagnostics);
+  }).diagnostics.concat(audioControls(value).diagnostics, value.provider === undefined || Option.isSome(Schema.decodeUnknownOption(ProviderSetting)(value.provider)) ? [] : ['Invalid voice provider; using auto.']);
 }
 
 /** True when the settings file itself contains a halfDuplex key. */
@@ -281,8 +333,11 @@ export function readMuteShortcutSync(path = DEFAULT_SETTINGS_PATH): string {
   }
 }
 
+const KnownVoice = Schema.String.check(Schema.makeFilter((voice: string) => !voice || knownVoice('openai', voice) || knownVoice('gemini', voice) || 'unknown voice'));
+
 const VoicePreferences = Schema.Struct({
-  voice: Schema.Literals(REALTIME_VOICES),
+  provider: ProviderSetting,
+  voice: KnownVoice,
   liveInstructions: Schema.String,
   voiceInstructions: Schema.String,
   vadThreshold: VadThreshold,
@@ -299,15 +354,9 @@ const VoicePreferences = Schema.Struct({
 
 export type VoicePreferences = typeof VoicePreferences.Type;
 
-// Save panel fields only, preserving capture/playback commands and other user-owned keys.
+// Merge a checked patch into the file, preserving capture/playback commands and other user-owned keys.
 // Invalid files and credential-bearing files must not be rewritten or backed up.
-export const saveVoicePreferences = Effect.fn('saveVoicePreferences')(function*(preferences: VoicePreferences, path = DEFAULT_SETTINGS_PATH) {
-  const checked = yield* atomic(() => decodeJson(VoicePreferences, {
-    ...preferences,
-    liveInstructions: storedLiveInstructions(preferences.liveInstructions),
-    voiceInstructions: preferences.voiceInstructions.trim(),
-  }, 'Invalid voice preferences'));
-
+const writeSettingsPatch = Effect.fn('writeSettingsPatch')(function*(patch: Record<string, Json>, path: string) {
   yield* Effect.tryPromise({
     try: async () => {
       let current: Record<string, Json> = {};
@@ -322,7 +371,7 @@ export const saveVoicePreferences = Effect.fn('saveVoicePreferences')(function*(
         catch { throw new VoiceError({ code: 'settings-write', message: 'Voice settings contain invalid JSON; file left unchanged.' }); }
 
         current = decodeJson(Schema.Record(Schema.String, Schema.Json), parsed, 'Voice settings must be a JSON object; file left unchanged.');
-        requireValue(!('apiKey' in current) && !('OPENAI_API_KEY' in current), 'Remove credentials from voice settings before saving preferences. Use the process environment.', 'settings-write');
+        requireValue(!['apiKey', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY'].some(key => key in current), 'Remove credentials from voice settings before saving preferences. Use the process environment.', 'settings-write');
       } catch (error) {
         const code = Schema.decodeUnknownOption(Schema.Struct({ code: Schema.String }))(error);
 
@@ -333,10 +382,27 @@ export const saveVoicePreferences = Effect.fn('saveVoicePreferences')(function*(
       const temporary = `${path}.${randomUUID()}.tmp`;
 
       try {
-        await writeFile(temporary, JSON.stringify({ ...current, ...checked }, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+        await writeFile(temporary, JSON.stringify({ ...current, ...patch }, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
         await rename(temporary, path);
       } finally { await rm(temporary, { force: true }); }
     },
     catch: error => error instanceof VoiceError ? error : new VoiceError({ code: 'settings-write', message: 'Could not save voice preferences. Check settings file permissions.' }),
   });
+});
+
+export const saveVoicePreferences = Effect.fn('saveVoicePreferences')(function*(preferences: VoicePreferences, path = DEFAULT_SETTINGS_PATH) {
+  const checked = yield* atomic(() => decodeJson(VoicePreferences, {
+    ...preferences,
+    liveInstructions: storedLiveInstructions(preferences.liveInstructions),
+    voiceInstructions: preferences.voiceInstructions.trim(),
+  }, 'Invalid voice preferences'));
+
+  yield* writeSettingsPatch(checked, path);
+});
+
+/** `/voice provider <name>`: persist only the provider. */
+export const saveVoiceProvider = Effect.fn('saveVoiceProvider')(function*(provider: ProviderSetting, path = DEFAULT_SETTINGS_PATH) {
+  const checked = yield* atomic(() => decodeJson(ProviderSetting, provider, 'Invalid voice provider'));
+
+  yield* writeSettingsPatch({ provider: checked }, path);
 });

@@ -18,6 +18,7 @@ function scratch(t: TestContext) {
 
 function prefs(patch: Partial<VoicePreferences> = {}): VoicePreferences {
   return {
+    provider: 'auto',
     voice: 'cedar',
     liveInstructions: '',
     voiceInstructions: '',

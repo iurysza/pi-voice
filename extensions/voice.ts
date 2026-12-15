@@ -7,7 +7,9 @@ import { subscribeVoiceMenu } from '../src/menu-contribution.ts';
 import { voiceInstructions } from '../src/prompt.ts';
 import { showVoiceMenu } from '../src/voice-menu.ts';
 import { showVoiceSettings } from '../src/voice-settings-panel.ts';
-import { loadSettings, readMuteShortcutSync, type VoiceSettings } from '../src/settings.ts';
+import { loadSettings, readMuteShortcutSync, resolveSession, saveVoiceProvider, type VoiceSettings } from '../src/settings.ts';
+import { PROVIDER_PROFILES, isProvider, providerKey, type Provider } from '../src/providers.ts';
+import { acquireGeminiTransport } from '../src/gemini-transport.ts';
 import { stripModelFor } from '../src/strip-model.ts';
 import { stripWidget, type VoiceStripModel } from '../src/voice-strip.ts';
 import { acquireFakeMedia, acquireMedia, resolveAudioHost, type Media } from '../src/media.ts';
@@ -29,10 +31,10 @@ export interface VoiceDependencies {
 
 class VoiceResources extends Context.Service<VoiceResources, { media: Media; transport: Transport; loop: VoiceLoop }>()('pi-voice/VoiceResources') {}
 
-function envKey(): Redacted.Redacted<string> | undefined {
-  const value = process.env.OPENAI_API_KEY;
+function envKey(provider: Provider): Redacted.Redacted<string> | undefined {
+  const value = providerKey(provider);
 
-  return value && value.trim() ? Redacted.make(value) : undefined;
+  return value ? Redacted.make(value) : undefined;
 }
 
 function statusWidget(presentation: StatusPresentation) {
@@ -91,6 +93,8 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
   let closing: Promise<void> | undefined;
   let startToken = 0;
   let startupRetryUsed = false;
+  // Set by /voice start <provider> for this Pi session; cleared by /voice provider.
+  let lastProvider: Provider | undefined;
   let showBackendMessages = false;
   let showStatusLine = true;
   let showStrip = true;
@@ -190,7 +194,7 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
     return closing;
   }
 
-  async function startVoice(ctx: ExtensionContext, mode: 'toggle' | 'replace' = 'toggle') {
+  async function startVoice(ctx: ExtensionContext, mode: 'toggle' | 'replace' = 'toggle', providerOverride?: Provider) {
     const token = ++startToken;
 
     if (mode === 'toggle' && loop && (loop.state.phase === 'active' || loop.state.phase === 'starting')) {
@@ -212,7 +216,11 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
     applyRuntimeSettings(settings);
     const instructions = voiceInstructions(settings.voiceInstructions, settings.liveInstructions);
     const fake = dependencies.fake === true || process.env.PI_VOICE_TRANSPORT === 'fake' || Boolean(dependencies.media && dependencies.transport);
-    const apiKey = dependencies.apiKey ?? envKey();
+    const session = resolveSession(settings, providerOverride ?? lastProvider);
+    lastProvider = providerOverride ?? lastProvider;
+
+    for (const note of session.notes) ctx.ui.notify(note, 'warning');
+    const apiKey = dependencies.apiKey ?? envKey(session.provider);
     const host = hostFor(ctx, pi, publishStatus);
     host.endSession = () => { void closeVoice(); };
 
@@ -220,7 +228,7 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
       if (startupRetryUsed) return;
       startupRetryUsed = true;
       void closeVoice().then(() => {
-        if (currentCtx) return startVoice(currentCtx);
+        if (currentCtx) return startVoice(currentCtx, 'toggle', session.provider);
       });
     };
 
@@ -232,16 +240,17 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
 
       const websocketOptions: Parameters<typeof acquireWebsocketTransport>[0] = {
         apiKey: apiKey ?? Redacted.make(''),
-        model: settings.model,
-        voice: settings.voice,
+        model: session.model,
+        voice: session.voice,
         instructions,
-        wsUrl: settings.wsUrl,
+        wsUrl: session.wsUrl,
         turnDetection: settings,
       };
 
       if (dependencies.createSocket) Object.assign(websocketOptions, { createSocket: dependencies.createSocket });
 
-      const transport = dependencies.transport ?? (fake ? yield* acquireFakeTransport() : yield* acquireWebsocketTransport(websocketOptions));
+      const live = session.provider === 'gemini' ? acquireGeminiTransport(websocketOptions) : acquireWebsocketTransport(websocketOptions);
+      const transport = dependencies.transport ?? (fake ? yield* acquireFakeTransport() : yield* live);
 
       const next = new VoiceLoop(media, transport, host, initialState(), settings.interruptResponse, {
         halfDuplex: settings.halfDuplex,
@@ -256,7 +265,7 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
 
         return next;
       }), resource => Effect.sync(() => resource.detach()));
-      yield* Effect.promise(() => transport.start({ instructions, voice: settings.voice, model: settings.model }));
+      yield* Effect.promise(() => transport.start({ instructions, voice: session.voice, model: session.model }));
 
       return VoiceResources.of({ media, transport, loop: next });
     })));
@@ -292,9 +301,9 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
   }
 
   pi.registerCommand('voice', {
-    description: 'Live voice: start, stop, mute, or settings for voice and speaking style',
+    description: 'Live voice: start [openai|gemini], stop, mute, provider <auto|openai|gemini>, or settings',
     getArgumentCompletions: prefix => {
-      const items = ['start', 'stop', 'mute', 'settings'].flatMap(value => value.startsWith(prefix) ? [{ value, label: value }] : []);
+      const items = ['start', 'start openai', 'start gemini', 'stop', 'mute', 'provider', 'provider auto', 'provider openai', 'provider gemini', 'settings'].flatMap(value => value.startsWith(prefix) ? [{ value, label: value }] : []);
 
       return items.length > 0 ? items : null;
     },
@@ -338,6 +347,39 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
           startupRetryUsed = false;
           await startVoice(ctx, 'replace');
         }
+
+        return;
+      }
+
+      const [verb = '', arg = ''] = sub.split(/\s+/);
+
+      if (verb === 'provider') {
+        if (!arg) {
+          const loaded = dependencies.settings ?? (await Effect.runPromise(loadSettings(dependencies.settingsPath))).settings;
+          const active = resolveSession(loaded, lastProvider);
+
+          return ctx.ui.notify(`Voice provider: ${loaded.provider} (next session uses ${PROVIDER_PROFILES[active.provider].label}, ${active.model}, voice ${active.voice})`, 'info');
+        }
+
+        if (arg !== 'auto' && !isProvider(arg)) return ctx.ui.notify('Use /voice provider auto, openai or gemini', 'warning');
+
+        try {
+          await Effect.runPromise(saveVoiceProvider(arg, dependencies.settingsPath));
+        } catch (error) {
+          return ctx.ui.notify(errorMessage(isError(error) ? error : new Error('Could not save the voice provider')), 'error');
+        }
+
+        lastProvider = undefined;
+        const live = Boolean(loop && (loop.state.phase === 'active' || loop.state.phase === 'starting'));
+        ctx.ui.notify(`Voice provider set to ${arg}.${live ? ' Restart voice to switch.' : ''}`, 'info');
+
+        return;
+      }
+
+      if (verb === 'start') {
+        if (arg && !isProvider(arg)) return ctx.ui.notify('Use /voice start openai or /voice start gemini', 'warning');
+        startupRetryUsed = false;
+        await startVoice(ctx, arg ? 'replace' : 'toggle', isProvider(arg) ? arg : undefined);
 
         return;
       }

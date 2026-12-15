@@ -62,7 +62,7 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc && npm run build:host",
     "prepare": "npm run build",
-    "test": "node --test dist/test/*.test.js",
+    "test": "node --import ./dist/test/hermetic-env.js --test dist/test/*.test.js",
     "lint": "oxlint",
     "test:all": "npm run typecheck && npm run build && npm test",
     "pack:check": "npm pack --dry-run",

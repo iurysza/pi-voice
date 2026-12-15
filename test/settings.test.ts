@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Effect, Option } from 'effect';
-import { DEFAULT_SETTINGS, loadSettings, normalizeSettings, parseBoundedNumber, settingsDiagnostics, VadSilence, VadThreshold } from '../src/settings.ts';
+import { DEFAULT_SETTINGS, loadSettings, normalizeSettings, parseBoundedNumber, resolveSession, settingsDiagnostics, VadSilence, VadThreshold } from '../src/settings.ts';
 import { LIVE_INSTRUCTIONS } from '../src/prompt.ts';
 
 test('missing settings files use defaults and never invent API keys', async () => {
@@ -51,9 +51,13 @@ test('malformed and valid files stay key-free', async () => {
     assert.equal(loaded.settings.voice, 'marin');
     assert.equal('apiKey' in loaded.settings, false);
     assert.deepEqual(normalizeSettings({ sampleRate: 0, model: '  ' }), DEFAULT_SETTINGS);
-    assert.equal(normalizeSettings({ voice: 'cove', sampleRate: 48000, wsUrl: 'http://example.com' }).voice, 'marin');
-    assert.equal(normalizeSettings({ voice: 'cove', sampleRate: 48000, wsUrl: 'http://example.com' }).sampleRate, 24000);
-    assert.equal(normalizeSettings({ voice: 'cove', sampleRate: 48000, wsUrl: 'http://example.com' }).wsUrl, 'wss://api.openai.com/v1/realtime');
+    const odd = normalizeSettings({ voice: 'cove', sampleRate: 48000, wsUrl: 'http://example.com' });
+    assert.equal(odd.voice, '');
+    assert.equal(odd.sampleRate, 24000);
+    assert.equal(odd.wsUrl, '');
+    const openai = resolveSession(odd, 'openai');
+    assert.equal(openai.voice, 'marin');
+    assert.equal(openai.wsUrl, 'wss://api.openai.com/v1/realtime');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -64,7 +68,8 @@ test('canonicalize reports why cove, sampleRate, and bad websocket URLs were ign
     const file = path.join(root, 'odd.json');
     fs.writeFileSync(file, JSON.stringify({ voice: 'cove', sampleRate: 16000, wsUrl: 'https://evil.example/v1' }));
     const loaded = await Effect.runPromise(loadSettings(file));
-    assert.equal(loaded.settings.voice, 'marin');
+    assert.equal(loaded.settings.voice, '');
+    assert.equal(resolveSession(loaded.settings, 'openai').voice, 'marin');
     assert.equal(loaded.settings.sampleRate, 24000);
     assert.ok(loaded.diagnostics.some(line => /cove/.test(line)));
     assert.ok(loaded.diagnostics.some(line => /24 kHz/.test(line)));
@@ -72,7 +77,8 @@ test('canonicalize reports why cove, sampleRate, and bad websocket URLs were ign
     const hijack = path.join(root, 'hijack.json');
     fs.writeFileSync(hijack, JSON.stringify({ wsUrl: 'wss://evil.example/v1/realtime' }));
     const hijacked = await Effect.runPromise(loadSettings(hijack));
-    assert.equal(hijacked.settings.wsUrl, 'wss://api.openai.com/v1/realtime');
+    assert.equal(hijacked.settings.wsUrl, '');
+    assert.equal(resolveSession(hijacked.settings, 'openai').wsUrl, 'wss://api.openai.com/v1/realtime');
     assert.ok(hijacked.diagnostics.some(line => /evil.example/.test(line)));
     const custom = path.join(root, 'custom.json');
     fs.writeFileSync(custom, JSON.stringify({ captureCommand: ['rec', '-r', '48000', '-'] }));

@@ -2,7 +2,7 @@
 // Builds the Rust AEC audio host (host/ -> host/target/release/pi-voice-host).
 //
 // - PI_VOICE_SKIP_HOST=1: skip on purpose (CI without audio dev libraries).
-// - cargo missing: print a note and skip; Pi Voice falls back to SoX until Slice C.
+// - cargo missing: print a note and skip; pi-voice requires the compiled host at runtime.
 // - cargo present and the build fails: always exit 1 with the cargo output.
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';

@@ -1,9 +1,6 @@
 import type { MessageRenderer } from '@earendil-works/pi-coding-agent';
 import { sliceByColumn, stripTerminalSequences, visibleWidth, wrapTextWithAnsi } from '@earendil-works/pi-tui';
-import { Option, Predicate, Schema } from 'effect';
-import { parseDelegation } from './delegation.ts';
-
-export const BACKEND_ENTRY_TYPE = 'pi-voice.backend';
+import { Option, Schema } from 'effect';
 
 const TITLE = 'pi-voice';
 
@@ -13,13 +10,11 @@ const ELLIPSIS = '…';
 
 const HANDOFF_PREVIEW_LINES = 2;
 
-const REPLY_PREVIEW_LINES = 1;
-
 const MIN_PREVIEW_WITH_BADGE = 16;
 
 type ThemeColors = Pick<Parameters<MessageRenderer>[2], 'fg' | 'bg' | 'bold'>;
 
-type AccentRole = 'accent' | 'success' | 'warning';
+type AccentRole = 'accent' | 'warning';
 
 type CardBadge = {
   readonly text: string;
@@ -29,7 +24,6 @@ type CardBadge = {
 type BodySegment = {
   readonly text: string;
   readonly role: 'text' | 'warning' | 'muted';
-  readonly prefix?: { readonly text: string; readonly role: 'muted' | 'warning' };
 };
 
 function stripControlChars(input: string, keepNewlines: boolean): string {
@@ -50,24 +44,19 @@ function stripControlChars(input: string, keepNewlines: boolean): string {
   return result;
 }
 
-/** Strip ANSI/OSC sequences and collapse all whitespace/newlines into single spaces. */
+/** Strip ANSI/OSC sequences and collapse whitespace/newlines into single spaces. */
 export function sanitizeInline(input: string): string {
   const withoutAnsi = stripTerminalSequences(input).replace(/\r\n?|\n|\t/g, ' ');
 
   return stripControlChars(withoutAnsi, false).replace(/\s+/g, ' ').trim();
 }
 
-/** Strip ANSI/OSC sequences and normalize line endings while preserving paragraph breaks. */
 export function sanitizeMultiline(input: string): string {
   const withoutAnsi = stripTerminalSequences(input).replace(/\r\n?/g, '\n').replace(/\t/g, '   ');
 
   return stripControlChars(withoutAnsi, true);
 }
 
-/**
- * Truncate sanitized plain text without calling `truncateToWidth`, which emits `\x1b[0m`
- * and would wipe out the card's background color for the ellipsis and trailing padding.
- */
 function clipPlain(plain: string, maxWidth: number, ellipsis = ELLIPSIS): string {
   if (maxWidth <= 0 || !plain) return '';
 
@@ -128,7 +117,6 @@ function paintHeader(
   const icon = theme.fg(accentRole, glyph);
   const title = theme.fg('toolTitle', theme.bold(TITLE));
 
-  // Ultra-narrow fallback: keep the line strictly within width without breaking layout.
   if (width < 16) {
     const compact = sanitizeInline(`${glyph} ${TITLE}${preview ? ` ${preview}` : ''}`);
 
@@ -204,164 +192,66 @@ function paintBody(
 
     if (segmentIndex > 0) lines.push(paintCardLine(useRail ? rail : '', width, background));
 
-    const inputLines = normalized.split('\n');
-
-    inputLines.forEach((rawLine, lineIndex) => {
-      if (lineIndex === 0 && segment.prefix) {
-        const prefixText = sanitizeInline(segment.prefix.text);
-        const combined = rawLine ? `${prefixText} ${rawLine}` : prefixText;
-        const wrapped = wrapBodyLine(combined, bodyBudget);
-
-        wrapped.forEach((wrappedLine, wrappedIndex) => {
-          if (wrappedIndex === 0 && wrappedLine.startsWith(prefixText)) {
-            const rest = wrappedLine.slice(prefixText.length);
-            const styled = `${theme.fg(segment.prefix!.role, prefixText)}${rest ? theme.fg(segment.role, rest) : ''}`;
-            lines.push(paintCardLine(`${left}${styled}`, width, background));
-
-            return;
-          }
-
-          lines.push(paintCardLine(`${left}${wrappedLine ? theme.fg(segment.role, wrappedLine) : ''}`, width, background));
-        });
-
-        return;
-      }
-
+    for (const rawLine of normalized.split('\n')) {
       for (const wrappedLine of wrapBodyLine(rawLine, bodyBudget)) {
         lines.push(paintCardLine(`${left}${wrappedLine ? theme.fg(segment.role, wrappedLine) : ''}`, width, background));
       }
-    });
+    }
   });
 
   return lines;
 }
 
-function renderCard(options: {
-  readonly theme: ThemeColors;
-  readonly accentRole: AccentRole;
-  readonly glyph: string;
-  readonly preview: string;
-  readonly badge?: CardBadge;
-  readonly body: readonly BodySegment[];
-  readonly expanded: boolean;
-  readonly maxLines: number;
-}) {
-  const background = (text: string) => options.theme.bg('toolSuccessBg', text);
-
-  return {
-    render(width: number): string[] {
-      if (width <= 0) return [];
-
-      const header = paintHeader(
-        options.theme,
-        options.accentRole,
-        options.glyph,
-        options.preview,
-        width,
-        options.maxLines,
-        options.badge,
-        background,
-      );
-
-      if (!options.expanded) return header;
-
-      return [...header, ...paintBody(options.theme, options.accentRole, options.body, width, background)];
-    },
-    invalidate() {},
-  };
-}
-
 const DelegationDetails = Schema.Struct({
-  provider: Schema.optionalKey(Schema.String),
+  taskId: Schema.optionalKey(Schema.String),
+  summary: Schema.optionalKey(Schema.String),
+  steered: Schema.optionalKey(Schema.Boolean),
+  mode: Schema.optionalKey(Schema.String),
   model: Schema.optionalKey(Schema.String),
-  source: Schema.optionalKey(Schema.String),
 });
+
+function cleanLegacyDelegationContent(raw: string): string {
+  return raw.replace(/<\/?realtime_delegation(?:\s+[^>]*)?>/gi, '').trim();
+}
 
 export function renderDelegation(
   message: Parameters<MessageRenderer>[0],
   { expanded }: Parameters<MessageRenderer>[1],
   theme: ThemeColors,
 ) {
-  const content = typeof message.content === 'string' ? message.content : JSON.stringify(message.content, null, 2);
-  const parsed = parseDelegation(content);
-  const request = Option.isSome(parsed) ? parsed.value.request : content;
-  const summary = Option.isSome(parsed) ? parsed.value.summary?.trim() : undefined;
-  const source = Option.isSome(parsed) ? parsed.value.source : undefined;
+  const rawContent = typeof message.content === 'string' ? message.content : JSON.stringify(message.content, null, 2);
+  const request = cleanLegacyDelegationContent(rawContent);
   const details = Schema.decodeUnknownOption(DelegationDetails)(message.details);
+  const steered = Option.isSome(details) && details.value.steered === true;
+  const summary = Option.isSome(details) ? details.value.summary?.trim() : undefined;
+  const taskId = Option.isSome(details) ? details.value.taskId?.trim() : undefined;
+  const model = Option.isSome(details) ? details.value.model?.trim() : undefined;
 
-  const badgeLabel = Option.isSome(details)
-    ? details.value.model?.trim() || details.value.provider?.trim() || (source === 'transcript_tail_flush' ? 'tail flush' : '')
-    : (source === 'transcript_tail_flush' ? 'tail flush' : '');
-
+  const badgeParts = [taskId, steered ? 'steer' : model].filter((part): part is string => Boolean(part));
+  const badgeText = badgeParts.join(' · ');
   const preview = sanitizeInline(summary || request);
+  const accentRole: AccentRole = steered ? 'warning' : 'accent';
+  const background = (text: string) => theme.bg('toolSuccessBg', text);
 
-  return renderCard(badgeLabel
-    ? {
+  return {
+    render(width: number): string[] {
+      if (width <= 0) return [];
+
+      const header = paintHeader(
         theme,
-        accentRole: 'accent',
-        glyph: '\u{F1D8}',
+        accentRole,
+        '\u{F1D8}',
         preview,
-        badge: { text: badgeLabel, role: 'dim' },
-        body: [{ text: request, role: 'text' }],
-        expanded,
-        maxLines: HANDOFF_PREVIEW_LINES,
-      }
-    : {
-        theme,
-        accentRole: 'accent',
-        glyph: '\u{F1D8}',
-        preview,
-        body: [{ text: request, role: 'text' }],
-        expanded,
-        maxLines: HANDOFF_PREVIEW_LINES,
-      });
-}
+        width,
+        HANDOFF_PREVIEW_LINES,
+        badgeText ? { text: badgeText, role: steered ? 'warning' : 'dim' } : undefined,
+        background,
+      );
 
-const BackendEntry = Schema.Struct({
-  data: Schema.optionalKey(Schema.Unknown),
-});
+      if (!expanded) return header;
 
-const BackendData = Schema.Struct({
-  text: Schema.optionalKey(Schema.String),
-  summary: Schema.optionalKey(Schema.String),
-  answer: Schema.optionalKey(Schema.String),
-  returnedToVoice: Schema.optionalKey(Schema.Boolean),
-  provider: Schema.optionalKey(Schema.String),
-  model: Schema.optionalKey(Schema.String),
-});
-
-export function renderBackend(
-  entry: unknown,
-  { expanded }: { expanded: boolean; outputPad?: number },
-  theme: ThemeColors,
-) {
-  const parsed = Schema.decodeUnknownOption(BackendEntry)(entry);
-  const data = Option.isSome(parsed) ? Schema.decodeUnknownOption(BackendData)(parsed.value.data) : Option.none();
-  const legacy = Predicate.isObject(entry) && Predicate.hasProperty(entry, 'data') && Predicate.isString(entry.data) ? entry.data : undefined;
-  const answer = Option.isSome(data) ? data.value.answer ?? data.value.text ?? legacy ?? JSON.stringify(entry) : legacy ?? JSON.stringify(entry);
-  const summary = Option.isSome(data) ? data.value.summary?.trim() : undefined;
-  const returned = Option.isSome(data) ? data.value.returnedToVoice ?? data.value.text !== undefined : true;
-  const preview = sanitizeInline(summary || answer);
-
-  const badge: CardBadge = returned
-    ? { text: 'reply', role: 'dim' }
-    : { text: 'withheld', role: 'warning' };
-
-  const body: BodySegment[] = returned
-    ? [{ text: answer, role: 'text', prefix: { text: '[BACKEND]', role: 'muted' } }]
-    : [
-        { text: 'Not returned to Voice. The answer exceeds the speakable limit.', role: 'warning' },
-        { text: answer, role: 'text' },
-      ];
-
-  return renderCard({
-    theme,
-    accentRole: returned ? 'success' : 'warning',
-    glyph: '\u{F112}',
-    preview,
-    badge,
-    body,
-    expanded,
-    maxLines: REPLY_PREVIEW_LINES,
-  });
+      return [...header, ...paintBody(theme, accentRole, [{ text: request, role: 'text' }], width, background)];
+    },
+    invalidate() {},
+  };
 }

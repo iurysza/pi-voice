@@ -1,46 +1,48 @@
-import { Context, Effect, Layer, Option, Redacted } from 'effect';
 import type { ExtensionAPI, ExtensionContext, Theme } from '@earendil-works/pi-coding-agent';
 import { truncateToWidth } from '@earendil-works/pi-tui';
-import { FOOTER_STATUS_KEY, echoTailMs, errorMessage, initialState, isError, statusLine, statusPresentation, type StatusPresentation, type VoiceState } from '../src/domain.ts';
-import { delegationContentForModel, displayedReply, displayedStreamingReply, parseDelegation, voiceReply, DELEGATION_CUSTOM_TYPE, isVoiceDelegationMessage, isVoiceDelegationTurn } from '../src/delegation.ts';
-import { createFooterSlotRegistration } from '../src/footer-slot.ts';
-import { subscribeVoiceMenu } from '../src/menu-contribution.ts';
-import { voiceInstructions } from '../src/prompt.ts';
-import { sessionCarryoverMessages } from '../src/context-carryover.ts';
-import { showVoiceMenu } from '../src/voice-menu.ts';
-import { showVoiceSettings } from '../src/voice-settings-panel.ts';
-import { loadSettings, readMuteShortcutSync, resolveSession, saveVoiceModel, saveVoiceProvider, type VoiceSettings } from '../src/settings.ts';
-import { GEMINI_MODELS, OPENAI_MODELS, PROVIDER_PROFILES, isProvider, providerKey, type Provider } from '../src/providers.ts';
-import { acquireGeminiLiveSession } from '../src/gemini-live.ts';
-import { acquireOpenAiLiveSession } from '../src/openai-live.ts';
-import { stripModelFor } from '../src/strip-model.ts';
-import { stripWidget, type VoiceStripModel } from '../src/voice-strip.ts';
-import { acquireFakeMedia, acquireMedia, resolveAudioHost, type Media } from '../src/media.ts';
-import { acquireFakeVoiceSession, capabilitiesFor, type CreateSocket, type VoiceSession } from '../src/voice-session.ts';
-import { NativeRuntime } from '../src/native-runtime.ts';
-import { VoiceLoop, type Host } from '../src/session.ts';
-import { extractLastAssistantMessage, extractSpeakableAssistant } from '../src/text.ts';
-import { BACKEND_ENTRY_TYPE, renderBackend, renderDelegation, sanitizeInline } from '../src/delegation-renderer.ts';
+import { Effect, Redacted } from 'effect';
+import { DELEGATION_CUSTOM_TYPE } from '../src/core/prompt.ts';
+import { capabilitiesForMode, type VoiceMode } from '../src/core/session.ts';
+import {
+  FOOTER_STATUS_KEY,
+  formatDuration,
+  formatUsd,
+  type StatusPresentation,
+  type VoiceStripView,
+} from '../src/core/view-model.ts';
+import type { AudioHostPort } from '../src/shell/audio-client.ts';
+import { createPiBridge } from '../src/shell/pi-bridge.ts';
+import { VoiceRuntime } from '../src/shell/runtime.ts';
+import {
+  loadSettings,
+  readGeminiApiKey,
+  readMuteShortcutSync,
+  saveVoiceMode,
+  type VoiceSettings,
+} from '../src/shell/settings.ts';
+import { renderDelegation, sanitizeInline } from '../src/shell/ui/delegation-renderer.ts';
+import { createFooterSlotRegistration } from '../src/shell/ui/footer-slot.ts';
+import { subscribeVoiceMenu } from '../src/shell/ui/menu-contribution.ts';
+import { showVoiceMenu } from '../src/shell/ui/voice-menu.ts';
+import { showVoiceSettings } from '../src/shell/ui/voice-settings-panel.ts';
+import { stripWidget } from '../src/shell/ui/voice-strip.ts';
+import type { CreateSocket, LiveSessionPort } from '../src/shell/ws-client.ts';
 
-export interface VoiceDependencies {
-  readonly media?: Media;
-  readonly session?: VoiceSession;
+export interface VoiceExtensionDeps {
+  readonly startAudioHost?: (maxPlayoutMs: number) => Promise<AudioHostPort>;
+  readonly createWsClient?: (options: { readonly wsUrl: string; readonly apiKey: Redacted.Redacted<string> }) => LiveSessionPort;
   readonly createSocket?: CreateSocket;
   readonly apiKey?: Redacted.Redacted<string>;
   readonly settings?: VoiceSettings;
   readonly settingsPath?: string;
-  readonly fake?: boolean;
+  readonly now?: () => number;
 }
 
-class VoiceResources extends Context.Service<VoiceResources, { media: Media; session: VoiceSession; loop: VoiceLoop }>()('pi-voice/VoiceResources') {}
-
-function envKey(provider: Provider): Redacted.Redacted<string> | undefined {
-  const value = providerKey(provider);
-
-  return value ? Redacted.make(value) : undefined;
+function isVoiceMode(value: string): value is VoiceMode {
+  return value === 'duplex' || value === 'live';
 }
 
-function statusWidget(presentation: StatusPresentation) {
+function statusLineWidget(presentation: StatusPresentation) {
   const label = sanitizeInline(presentation.label);
 
   return (_tui: { requestRender(): void }, theme: Theme) => ({
@@ -49,85 +51,19 @@ function statusWidget(presentation: StatusPresentation) {
   });
 }
 
-type Publish = (ctx: ExtensionContext, state: VoiceState | undefined) => void;
-
-type ActiveSessionMeta = { readonly provider: Provider; readonly model: string };
-
-function hostFor(ctx: ExtensionContext, pi: ExtensionAPI, publish: Publish, meta: () => ActiveSessionMeta | undefined): Host {
-  return {
-    sendDelegation(text) {
-      try {
-        const parsed = parseDelegation(text);
-
-        if (Option.isNone(parsed)) {
-          ctx.ui.notify('Voice handoff was not wrapped as a realtime delegation', 'warning');
-
-          return;
-        }
-
-        const busy = ctx.hasPendingMessages() || !ctx.isIdle();
-        const options = busy ? { triggerTurn: true as const, deliverAs: 'followUp' as const } : { triggerTurn: true as const };
-        const sessionMeta = meta();
-
-        const details: { request: string; summary?: string; source: typeof parsed.value.source; provider?: Provider; model?: string } = {
-          request: parsed.value.request,
-          source: parsed.value.source,
-        };
-
-        if (parsed.value.summary) details.summary = parsed.value.summary;
-
-        if (sessionMeta) {
-          details.provider = sessionMeta.provider;
-          details.model = sessionMeta.model;
-        }
-
-        pi.sendMessage({
-          customType: DELEGATION_CUSTOM_TYPE,
-          content: text,
-          display: true,
-          details,
-        }, options);
-      } catch (error) {
-        ctx.ui.notify(error instanceof Error ? error.message : 'Voice handoff failed', 'error');
-      }
-    },
-    setStatus(state) { publish(ctx, state); },
-    notify(message, level) { ctx.ui.notify(message, level); },
-    endSession() { /* bound after startVoice */ },
-    retryOnce() { /* bound after startVoice */ },
-  };
-}
-
-export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDependencies = {}) {
+export default function voiceExtension(pi: ExtensionAPI, deps: VoiceExtensionDeps = {}) {
   pi.registerMessageRenderer(DELEGATION_CUSTOM_TYPE, renderDelegation);
-  pi.registerEntryRenderer(BACKEND_ENTRY_TYPE, renderBackend);
-  pi.registerMarkdownTransformer?.((markdown, context) => displayedStreamingReply(markdown, context.isStreaming), { messageTypes: ['assistant'] });
   const footerSlot = createFooterSlotRegistration(pi.events, FOOTER_STATUS_KEY, 90, 'aux');
-  let stopMenu: (() => void) | undefined;
-  let lifetime: NativeRuntime<VoiceResources> | undefined;
-  let loop: VoiceLoop | undefined;
+
   let currentCtx: ExtensionContext | undefined;
-  const pendingSettlements: Array<{ owner: VoiceLoop | undefined; text: string }> = [];
-  // Preserves raw <voice_result> text across message_end in-place replacement so agent_end keeps summary & exact answer.
-  const rawVoiceReplies = new WeakMap<object, string>();
-  let turnIsVoice = false;
-  let replyStreaming = false;
-  let turnOwner: VoiceLoop | undefined;
-  let activeSession: ActiveSessionMeta | undefined;
-  let closing: Promise<void> | undefined;
-  let startToken = 0;
-  let startupRetryUsed = false;
-  // Set by /voice start <provider> for this Pi session; cleared by /voice provider.
-  let lastProvider: Provider | undefined;
-  let showBackendMessages = false;
-  let showStatusLine = true;
+  let stopMenu: (() => void) | undefined;
   let showStrip = true;
+  let showStatusLine = true;
   let muteHint: string | null = null;
-  let currentModel: VoiceStripModel | undefined;
+  let currentStrip: VoiceStripView | undefined;
   let stripMounted = false;
   let requestStripRender: (() => void) | undefined;
-  let lastFooterStatus: string | undefined;
-  let lastFooterCtx: ExtensionContext | undefined;
+  let lastFooterValue: string | undefined;
 
   function unmountStrip(ctx: ExtensionContext): void {
     if (stripMounted) ctx.ui.setWidget(FOOTER_STATUS_KEY, undefined);
@@ -135,35 +71,19 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
     requestStripRender = undefined;
   }
 
-  function publishStatus(ctx: ExtensionContext, state: VoiceState | undefined): void {
-    const presentation = state ? statusPresentation(state) : undefined;
-    const footerValue = presentation ? ctx.ui.theme.fg(presentation.role, presentation.glyph) : undefined;
+  function renderStatus(ctx: ExtensionContext, strip: VoiceStripView | undefined, status: StatusPresentation | undefined): void {
+    const footerValue = status ? ctx.ui.theme.fg(status.role, status.glyph) : undefined;
 
-    if (ctx !== lastFooterCtx || footerValue !== lastFooterStatus) {
-      lastFooterCtx = ctx;
-      lastFooterStatus = footerValue;
+    if (footerValue !== lastFooterValue) {
+      lastFooterValue = footerValue;
       ctx.ui.setStatus(FOOTER_STATUS_KEY, footerValue);
     }
 
-    const baseStripOptions = {
-      now: Date.now(),
-      muteHint,
-      animations: process.env.PI_VOICE_REDUCED_MOTION !== '1',
-      streaming: replyStreaming,
-      previous: currentModel,
-    };
+    currentStrip = showStrip ? strip : undefined;
 
-    const stripOptions = activeSession?.model
-      ? { ...baseStripOptions, providerLabel: activeSession.model }
-      : baseStripOptions;
-
-    currentModel = state && showStrip
-      ? stripModelFor(state, stripOptions)
-      : undefined;
-
-    if (presentation && showStrip && currentModel) {
+    if (currentStrip) {
       if (!stripMounted) {
-        const inner = stripWidget(() => currentModel);
+        const inner = stripWidget(() => currentStrip);
         ctx.ui.setWidget(FOOTER_STATUS_KEY, (tui, theme) => {
           requestStripRender = () => tui.requestRender();
           const component = inner(tui, theme);
@@ -179,34 +99,72 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
           };
         });
         stripMounted = true;
-      } else requestStripRender?.();
+      } else {
+        requestStripRender?.();
+      }
 
       return;
     }
 
     unmountStrip(ctx);
-    ctx.ui.setWidget(FOOTER_STATUS_KEY, presentation && showStatusLine ? statusWidget(presentation) : undefined);
+    ctx.ui.setWidget(FOOTER_STATUS_KEY, status && showStatusLine ? statusLineWidget(status) : undefined);
   }
 
-  function toggleMute(ctx: ExtensionContext): void {
-    if (!loop || (loop.state.phase !== 'active' && loop.state.phase !== 'starting')) {
-      ctx.ui.notify('Start voice mode before muting', 'warning');
+  const piBridge = createPiBridge(pi, {
+    onStepStarted: (tool, label) => runtime.handlePiStepStarted(tool, label),
+    onStepFinished: (tool, failed) => runtime.handlePiStepFinished(tool, failed),
+    onPromptStarted: prompt => runtime.handlePiPromptStarted(prompt),
+    onPromptEnded: () => runtime.handlePiPromptEnded(),
+    onDelegationSettled: (outcome, answer) => runtime.handlePiSettled(outcome, answer),
+  });
 
-      return;
-    }
+  const runtimeDeps: {
+    piBridge: typeof piBridge;
+    ui: {
+      onUpdate: (snapshot: { readonly strip: VoiceStripView | undefined; readonly status: StatusPresentation | undefined }) => void;
+      onNotify: (message: string, level: 'info' | 'warning' | 'error') => void;
+    };
+    startAudioHost?: (maxPlayoutMs: number) => Promise<AudioHostPort>;
+    createWsClient?: (options: { readonly wsUrl: string; readonly apiKey: Redacted.Redacted<string> }) => LiveSessionPort;
+    createSocket?: CreateSocket;
+    now?: () => number;
+    muteHint: () => string | null;
+  } = {
+    piBridge,
+    ui: {
+      onUpdate: ({ strip, status }) => {
+        if (currentCtx) renderStatus(currentCtx, strip, status);
+      },
+      onNotify: (message, level) => {
+        currentCtx?.ui.notify(message, level);
+      },
+    },
+    muteHint: () => muteHint,
+  };
 
-    loop.mute();
-  }
+  if (deps.startAudioHost) runtimeDeps.startAudioHost = deps.startAudioHost;
+
+  if (deps.createWsClient) runtimeDeps.createWsClient = deps.createWsClient;
+
+  if (deps.createSocket) runtimeDeps.createSocket = deps.createSocket;
+
+  if (deps.now) runtimeDeps.now = deps.now;
+
+  const runtime = new VoiceRuntime(runtimeDeps);
 
   function registerMuteShortcut(): void {
-    const key = dependencies.settings?.muteShortcut ?? readMuteShortcutSync(dependencies.settingsPath);
+    const key = deps.settings?.muteShortcut ?? readMuteShortcutSync(deps.settingsPath);
     muteHint = key;
 
     try {
-      // SAFETY: the key id is user text; Pi's registerShortcut throws on one it cannot parse and the catch below handles that.
+      // SAFETY: user-provided Pi key id; registerShortcut throws on invalid strings and is caught below.
       pi.registerShortcut(key as Parameters<ExtensionAPI['registerShortcut']>[0], {
         description: 'Mute or unmute voice mode',
-        handler: ctx => { toggleMute(ctx); },
+        handler: ctx => {
+          currentCtx = ctx;
+
+          if (!runtime.toggleMute()) ctx.ui.notify('Start voice mode before muting', 'warning');
+        },
       });
     } catch (error) {
       muteHint = null;
@@ -216,478 +174,211 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
 
   registerMuteShortcut();
 
-  function applyRuntimeSettings(settings: VoiceSettings): void {
-    showBackendMessages = settings.showBackendMessages;
-    showStatusLine = settings.showStatusLine;
+  async function resolveSettings(ctx: ExtensionContext): Promise<VoiceSettings> {
+    if (deps.settings) return deps.settings;
+    const loaded = await Effect.runPromise(loadSettings(deps.settingsPath));
+
+    for (const diagnostic of loaded.diagnostics) ctx.ui.notify(diagnostic, 'warning');
+
+    return loaded.settings;
+  }
+
+  async function startSession(ctx: ExtensionContext, modeOverride?: VoiceMode): Promise<void> {
+    const settings = await resolveSettings(ctx);
     showStrip = settings.showStrip;
-  }
+    showStatusLine = settings.showStatusLine;
 
-  function closeVoice(intent: 'stop' | 'abandon' = 'abandon'): Promise<void> {
-    if (closing) return closing;
-    const currentLoop = loop;
-    const currentLifetime = lifetime;
-    loop = undefined;
-    lifetime = undefined;
-    activeSession = undefined;
-    pendingSettlements.length = 0;
-    turnIsVoice = false;
-    replyStreaming = false;
-    // Keep the in-flight turn's owner until agent_end, even across voice restarts.
-    closing = (async () => {
-      try {
-        if (intent === 'stop') currentLoop?.requestStop();
-        else currentLoop?.abandon();
-        currentLoop?.detach();
-        await currentLifetime?.close();
-        currentLoop?.finishStop();
+    const apiKey = deps.apiKey ?? readGeminiApiKey();
 
-        if (currentCtx) publishStatus(currentCtx, currentLoop?.state);
-      } finally {
-        closing = undefined;
-      }
-    })();
-
-    return closing;
-  }
-
-  async function startVoice(ctx: ExtensionContext, mode: 'toggle' | 'replace' = 'toggle', providerOverride?: Provider) {
-    const token = ++startToken;
-
-    if (mode === 'toggle' && loop && (loop.state.phase === 'active' || loop.state.phase === 'starting')) {
-      await closeVoice('stop');
+    if (!apiKey) {
+      ctx.ui.notify('Gemini voice needs GEMINI_API_KEY (or GOOGLE_API_KEY) in the environment.', 'error');
 
       return;
     }
 
-    await closeVoice('abandon');
+    const startOptions: {
+      ctx: ExtensionContext;
+      settings: VoiceSettings;
+      apiKey: Redacted.Redacted<string>;
+      modeOverride?: VoiceMode;
+    } = { ctx, settings, apiKey };
 
-    if (token !== startToken) return;
+    if (modeOverride) startOptions.modeOverride = modeOverride;
 
-    const loaded = dependencies.settings
-      ? { path: 'injected', loaded: true, settings: dependencies.settings, diagnostics: [] }
-      : await Effect.runPromise(loadSettings(dependencies.settingsPath));
-
-    for (const diagnostic of loaded.diagnostics) ctx.ui.notify(diagnostic, 'warning');
-    const settings = loaded.settings;
-    applyRuntimeSettings(settings);
-    const fake = dependencies.fake === true || process.env.PI_VOICE_TRANSPORT === 'fake' || Boolean(dependencies.media && dependencies.session);
-    const resolved = resolveSession(settings, providerOverride ?? lastProvider);
-    lastProvider = providerOverride ?? lastProvider;
-
-    for (const note of resolved.notes) ctx.ui.notify(note, 'warning');
-    const capabilities = dependencies.session?.capabilities ?? capabilitiesFor(resolved.provider, resolved.model);
-
-    const instructions = voiceInstructions(settings.voiceInstructions, settings.liveInstructions, {
-      enabled: capabilities.fullDuplex,
-      style: settings.duplexStyle,
-    });
-
-    // Read the branch at each start so a restart or retry carries the latest turns.
-    const carryover = sessionCarryoverMessages(ctx);
-    const apiKey = dependencies.apiKey ?? envKey(resolved.provider);
-    activeSession = { provider: resolved.provider, model: resolved.model };
-    const host = hostFor(ctx, pi, publishStatus, () => activeSession);
-    host.endSession = () => { void closeVoice(); };
-
-    host.retryOnce = () => {
-      if (startupRetryUsed) return;
-      startupRetryUsed = true;
-      void closeVoice().then(() => {
-        if (currentCtx) return startVoice(currentCtx, 'toggle', resolved.provider);
-      });
-    };
-
-    const audioHost = resolveAudioHost(settings.audioHost);
-    const agentTurnRunning = !ctx.isIdle() || ctx.hasPendingMessages();
-
-    const active = new NativeRuntime(Layer.effect(VoiceResources, Effect.gen(function* () {
-      const media = dependencies.media ?? (fake
-        ? yield* acquireFakeMedia(capabilities.captureSampleRate)
-        : yield* acquireMedia(audioHost, {
-          captureCommand: settings.captureCommand,
-          playbackCommand: settings.playbackCommand,
-          playbackPaddingMs: settings.playbackPaddingMs,
-          captureRate: capabilities.captureSampleRate,
-          maxPlayoutMs: capabilities.maxPlayoutMs,
-        }));
-
-      const commonOptions = {
-        apiKey: apiKey ?? Redacted.make(''),
-        model: resolved.model,
-        voice: resolved.voice,
-        instructions,
-        wsUrl: resolved.wsUrl,
-        turnDetection: settings,
-      };
-
-      const geminiOptions: Parameters<typeof acquireGeminiLiveSession>[0] = {
-        ...commonOptions,
-        thinkingLevel: settings.thinkingLevel,
-        googleSearch: settings.googleSearch,
-        inputSampleRate: media.captureSampleRate,
-      };
-
-      const openAiOptions: Parameters<typeof acquireOpenAiLiveSession>[0] = { ...commonOptions };
-
-      if (dependencies.createSocket) {
-        Object.assign(geminiOptions, { createSocket: dependencies.createSocket });
-        Object.assign(openAiOptions, { createSocket: dependencies.createSocket });
-      }
-
-      const liveSession = resolved.provider === 'gemini'
-        ? acquireGeminiLiveSession(geminiOptions)
-        : acquireOpenAiLiveSession(openAiOptions);
-
-      const voiceSession = dependencies.session ?? (fake ? yield* acquireFakeVoiceSession(capabilities) : yield* liveSession);
-
-      const next = new VoiceLoop(media, voiceSession, host, initialState(), settings.interruptResponse, {
-        mode: settings.echoGuard,
-        tailMs: echoTailMs(settings.playbackPaddingMs),
-      }, !fake && audioHost.kind === 'helper');
-
-      yield* Effect.acquireRelease(Effect.sync(() => {
-        next.attach();
-        next.begin({ agentTurnRunning, startupRetry: startupRetryUsed ? 'used' : 'available' });
-        next.markBackend();
-
-        return next;
-      }), resource => Effect.sync(() => resource.detach()));
-
-      const startOptions: {
-        instructions: string;
-        voice: string;
-        model: string;
-        carryover?: typeof carryover;
-      } = { instructions, voice: resolved.voice, model: resolved.model };
-
-      if (carryover.length > 0) startOptions.carryover = carryover;
-      yield* Effect.promise(() => voiceSession.start(startOptions));
-
-      return VoiceResources.of({ media, session: voiceSession, loop: next });
-    })));
-
-    lifetime = active;
-
-    try {
-      const resources = await active.run(VoiceResources.use(Effect.succeed));
-
-      if (token !== startToken || active.closed) {
-        await active.close();
-
-        if (lifetime === active) lifetime = undefined;
-
-        return;
-      }
-
-      loop = resources.loop;
-      loop.armStartup();
-      publishStatus(ctx, loop.state);
-      void active.run(Effect.never).catch(error => {
-        if (active.closed || active !== lifetime) return;
-        const message = errorMessage(isError(error) ? error : new Error('Voice session failed'));
-        ctx.ui.notify(message, 'error');
-        void closeVoice();
-      });
-    } catch (error) {
-      await active.close();
-
-      if (lifetime === active) lifetime = undefined;
-      ctx.ui.notify(errorMessage(isError(error) ? error : new Error('Voice failed to start')), 'error');
-    }
+    await runtime.start(startOptions);
   }
 
-  const modelCompletions = ['model', 'model default', ...GEMINI_MODELS.map(preset => `model ${preset.id}`), ...OPENAI_MODELS.map(preset => `model ${preset.id}`)];
+  function formatStatusSummary(settings: VoiceSettings): string {
+    const { session, ledger } = runtime.state;
+
+    if (session.tag === 'idle') {
+      const caps = capabilitiesForMode(settings.mode, settings.model || undefined);
+      const errSuffix = session.lastError ? ` · last error: ${session.lastError}` : '';
+
+      return `Voice inactive (next: ${caps.mode} / ${caps.model}, voice ${settings.voice})${errSuffix}`;
+    }
+
+    if (session.tag === 'connecting') {
+      return `Voice connecting (${session.caps.mode} / ${session.caps.model})`;
+    }
+
+    if (session.tag === 'stopping') return 'Voice stopping';
+
+    const elapsed = Math.max(0, Math.floor(((deps.now ?? Date.now)() - session.startedAtMs) / 1000));
+    const seconds = Math.max(session.usage.audioSeconds, elapsed);
+
+    const usd = session.caps.billingUnit === 'duration'
+      ? Math.max(session.usage.estimatedUsd, (seconds / 60) * 0.09)
+      : session.usage.estimatedUsd;
+
+    const taskNote = ledger.tag === 'running' ? ` · task ${ledger.taskId}: ${ledger.summary}` : '';
+
+    return `Voice live · ${session.caps.mode} (${session.caps.model}) · mic ${session.mic} · ${formatDuration(seconds)} · ${formatUsd(usd)}${taskNote}`;
+  }
 
   pi.registerCommand('voice', {
-    description: 'Live voice: start [openai|gemini], stop, mute, provider <auto|openai|gemini>, model <id|default>, or settings',
+    description: 'Live voice: start [duplex|live], stop, mute, mode <duplex|live>, settings, status',
     getArgumentCompletions: prefix => {
-      const items = ['start', 'start openai', 'start gemini', 'stop', 'mute', 'provider', 'provider auto', 'provider openai', 'provider gemini', ...modelCompletions, 'settings'].flatMap(value => value.startsWith(prefix) ? [{ value, label: value }] : []);
+      const options = ['start', 'start duplex', 'start live', 'stop', 'mute', 'mode', 'mode duplex', 'mode live', 'settings', 'status'];
+      const matches = options.flatMap(value => value.startsWith(prefix) ? [{ value, label: value }] : []);
 
-      return items.length > 0 ? items : null;
+      return matches.length > 0 ? matches : null;
     },
     handler: async (args, ctx) => {
       currentCtx = ctx;
-      let sub = args.trim();
 
       if (ctx.mode !== 'tui') return ctx.ui.notify('Voice requires the native Pi TUI', 'warning');
 
-      if (!sub) {
-        const active = Boolean(loop && (loop.state.phase === 'active' || loop.state.phase === 'starting'));
-        const status = loop ? statusLine(loop.state) : undefined;
+      let sub = args.trim();
 
-        const menuOptions: { active: boolean; muted: boolean; status?: string } = {
+      if (!sub) {
+        const settings = await resolveSettings(ctx);
+        const session = runtime.state.session;
+        const active = runtime.isActive();
+        const mode = session.tag === 'live' || session.tag === 'connecting' ? session.caps.mode : settings.mode;
+        const muted = session.tag === 'live' && session.mic === 'muted';
+        const status = active ? `${mode} · ${muted ? 'muted' : 'live'}` : undefined;
+
+        const menuState: { active: boolean; muted: boolean; mode: VoiceMode; status?: string } = {
           active,
-          muted: loop?.state.microphoneMuted === true,
+          muted,
+          mode,
         };
 
-        if (status) menuOptions.status = status;
+        if (status) menuState.status = status;
 
-        const action = await showVoiceMenu(ctx.ui, menuOptions);
+        const action = await showVoiceMenu(ctx.ui, menuState);
 
         if (!action) return;
         sub = action;
       }
 
-      if (sub === 'settings') {
-        const sessionLive = Boolean(loop && (loop.state.phase === 'active' || loop.state.phase === 'starting'));
-        const result = await showVoiceSettings(ctx.ui, dependencies.settingsPath, { sessionLive });
-
-        if (!result.saved) return;
-
-        if (!dependencies.settings) {
-          const loaded = await Effect.runPromise(loadSettings(dependencies.settingsPath));
-          applyRuntimeSettings(loaded.settings);
-        }
-
-        if (currentCtx && loop) publishStatus(currentCtx, loop.state);
-
-        if (result.restart) {
-          startupRetryUsed = false;
-          await startVoice(ctx, 'replace');
-        }
-
-        return;
-      }
-
       const [verb = '', arg = ''] = sub.split(/\s+/);
 
-      if (verb === 'provider') {
-        if (!arg) {
-          const loaded = dependencies.settings ?? (await Effect.runPromise(loadSettings(dependencies.settingsPath))).settings;
-          const active = resolveSession(loaded, lastProvider);
+      if (verb === 'settings') {
+        const result = await showVoiceSettings(ctx.ui, deps.settingsPath, { sessionLive: runtime.isActive() });
 
-          return ctx.ui.notify(`Voice provider: ${loaded.provider} (next session uses ${PROVIDER_PROFILES[active.provider].label}, ${active.model}, voice ${active.voice})`, 'info');
-        }
+        if (!result.saved) return;
+        const settings = await resolveSettings(ctx);
+        showStrip = settings.showStrip;
+        showStatusLine = settings.showStatusLine;
 
-        if (arg !== 'auto' && !isProvider(arg)) return ctx.ui.notify('Use /voice provider auto, openai or gemini', 'warning');
-
-        try {
-          await Effect.runPromise(saveVoiceProvider(arg, dependencies.settingsPath));
-        } catch (error) {
-          return ctx.ui.notify(errorMessage(isError(error) ? error : new Error('Could not save the voice provider')), 'error');
-        }
-
-        lastProvider = undefined;
-        const live = Boolean(loop && (loop.state.phase === 'active' || loop.state.phase === 'starting'));
-        ctx.ui.notify(`Voice provider set to ${arg}.${live ? ' Restart voice to switch.' : ''}`, 'info');
+        if (result.restart) await startSession(ctx);
 
         return;
       }
 
-      if (verb === 'model') {
-        if (!arg) {
-          const loaded = dependencies.settings ?? (await Effect.runPromise(loadSettings(dependencies.settingsPath))).settings;
-          const active = resolveSession(loaded, lastProvider);
-          const configured = loaded.model || 'default';
+      if (verb === 'status') {
+        const settings = await resolveSettings(ctx);
+        ctx.ui.notify(formatStatusSummary(settings), 'info');
 
-          return ctx.ui.notify(`Voice model: ${configured} (next session uses ${PROVIDER_PROFILES[active.provider].label}, ${active.model}, voice ${active.voice})`, 'info');
+        return;
+      }
+
+      if (verb === 'mode') {
+        if (!arg) {
+          const settings = await resolveSettings(ctx);
+          const caps = capabilitiesForMode(settings.mode, settings.model || undefined);
+          ctx.ui.notify(`Voice mode: ${caps.mode} (${caps.model})`, 'info');
+
+          return;
         }
 
-        const nextModel = arg === 'default' || arg === 'auto' ? '' : arg.replace(/^models\//, '');
+        if (!isVoiceMode(arg)) {
+          ctx.ui.notify('Use /voice mode duplex or /voice mode live', 'warning');
+
+          return;
+        }
 
         try {
-          await Effect.runPromise(saveVoiceModel(nextModel, dependencies.settingsPath));
-        } catch (error) {
-          return ctx.ui.notify(errorMessage(isError(error) ? error : new Error('Could not save the voice model')), 'error');
+          await Effect.runPromise(saveVoiceMode(arg, deps.settingsPath));
+        } catch {
+          ctx.ui.notify('Could not save voice mode. Check settings file permissions.', 'error');
+
+          return;
         }
 
-        const live = Boolean(loop && (loop.state.phase === 'active' || loop.state.phase === 'starting'));
-        ctx.ui.notify(`Voice model set to ${nextModel || 'provider default'}.${live ? ' Restart voice to switch.' : ''}`, 'info');
+        ctx.ui.notify(`Voice mode set to ${arg}.${runtime.isActive() ? ' Restart voice to switch.' : ''}`, 'info');
+
+        return;
+      }
+
+      if (verb === 'mute') {
+        if (!runtime.toggleMute()) ctx.ui.notify('Voice is not active', 'warning');
+
+        return;
+      }
+
+      if (verb === 'stop') {
+        await runtime.stop();
 
         return;
       }
 
       if (verb === 'start') {
-        if (arg && !isProvider(arg)) return ctx.ui.notify('Use /voice start openai or /voice start gemini', 'warning');
-        startupRetryUsed = false;
-        await startVoice(ctx, arg ? 'replace' : 'toggle', isProvider(arg) ? arg : undefined);
+        if (arg && !isVoiceMode(arg)) {
+          ctx.ui.notify('Use /voice start duplex or /voice start live', 'warning');
+
+          return;
+        }
+
+        if (!arg && runtime.isActive()) {
+          await runtime.stop();
+
+          return;
+        }
+
+        await startSession(ctx, isVoiceMode(arg) ? arg : undefined);
 
         return;
       }
 
-      if (sub === 'mute') {
-        if (!loop || (loop.state.phase !== 'active' && loop.state.phase !== 'starting')) return ctx.ui.notify('Voice is not active', 'warning');
-        loop.mute();
+      if (runtime.isActive()) {
+        await runtime.stop();
 
         return;
       }
 
-      if (sub === 'stop') {
-        startupRetryUsed = false;
-        await closeVoice('stop');
-
-        return;
-      }
-
-      startupRetryUsed = false;
-      await startVoice(ctx);
+      await startSession(ctx);
     },
   });
 
   pi.on('session_start', async (_event, ctx) => {
     currentCtx = ctx;
-    lastFooterCtx = undefined;
-    lastFooterStatus = undefined;
-    startupRetryUsed = false;
+    lastFooterValue = undefined;
     stopMenu?.();
     stopMenu = subscribeVoiceMenu(pi.events);
     footerSlot.register();
-    await closeVoice();
-    turnOwner = undefined;
+    await runtime.stop();
   });
-  pi.on('input', (event, ctx) => {
-    currentCtx = ctx;
 
-    if (event.source !== 'interactive') return;
-
-    turnIsVoice = false;
-    replyStreaming = false;
-
-    if (!loop || loop.state.phase !== 'active') return;
-
-    loop.typed(event.text);
-
-    return undefined;
-  });
-  pi.on('context', event => {
-    const offer = turnIsVoice && loop?.state.phase === 'active';
-    let lastIndex = -1;
-
-    event.messages.forEach((message, index) => {
-      // Pi already types these messages. Narrow its string-or-block content without decoding or dropping host fields.
-      // oxlint-disable-next-line anti-slop/no-runtime-typeof
-      if (message.role === 'custom' && message.customType === DELEGATION_CUSTOM_TYPE && typeof message.content === 'string') lastIndex = index;
-    });
-
-    let changed = false;
-
-    const messages = event.messages.map((message, index) => {
-      // oxlint-disable-next-line anti-slop/no-runtime-typeof -- Pi's typed content union needs string narrowing only
-      if (message.role !== 'custom' || message.customType !== DELEGATION_CUSTOM_TYPE || typeof message.content !== 'string') return message;
-
-      const content = delegationContentForModel(message.content, offer && index === lastIndex);
-
-      if (content === message.content) return message;
-
-      changed = true;
-
-      return { ...message, content };
-    });
-
-    return changed ? { messages } : undefined;
-  });
-  pi.on('message_start', event => {
-    if (!isVoiceDelegationMessage(event.message)) {
-      if (event.message.role === 'user') {
-        turnIsVoice = false;
-        replyStreaming = false;
-      } else if (event.message.role === 'assistant' && turnIsVoice) {
-        replyStreaming = true;
-
-        if (currentCtx && loop) publishStatus(currentCtx, loop.state);
-      }
-
-      return;
-    }
-
-    turnIsVoice = true;
-    replyStreaming = false;
-    turnOwner = loop;
-  });
-  pi.on('message_end', event => {
-    // The model ends voice turns with a <voice_result> block. Capture raw text for agent_end before hiding tags in the transcript.
-    const message = event.message;
-
-    if (message.role === 'assistant' && replyStreaming) {
-      replyStreaming = false;
-
-      if (currentCtx && loop) publishStatus(currentCtx, loop.state);
-    }
-
-    if (message.role !== 'assistant' || !Array.isArray(message.content)) return undefined;
-
-    let changed = false;
-    const rawParts: string[] = [];
-
-    const content = message.content.map(part => {
-      if (part.type !== 'text') return part;
-
-      if (part.text) rawParts.push(part.text);
-
-      if (!part.text.includes('<voice_result')) return part;
-      const cleaned = displayedReply(part.text);
-
-      if (cleaned === part.text) return part;
-      changed = true;
-
-      return { ...part, text: cleaned };
-    });
-
-    if (changed) {
-      rawVoiceReplies.set(message, rawParts.join('\n\n'));
-
-      return { message: { ...message, content } };
-    }
-
-    return undefined;
-  });
-  pi.on('agent_end', event => {
-    const marked = turnIsVoice || isVoiceDelegationTurn(event);
-    const owner = turnOwner ?? loop;
-    turnIsVoice = false;
-    replyStreaming = false;
-    turnOwner = undefined;
-
-    const extracted = extractSpeakableAssistant(event);
-    const lastAssistant = extractLastAssistantMessage(event);
-    const savedRaw = lastAssistant ? rawVoiceReplies.get(lastAssistant) : undefined;
-    const speakable = extracted === undefined ? undefined : (savedRaw ?? extracted);
-
-    if (marked) {
-      pendingSettlements.push({ owner, text: speakable ?? '' });
-
-      return;
-    }
-
-    const pending = pendingSettlements.at(-1);
-
-    if (!pending || speakable === undefined) return;
-
-    pending.text = speakable;
-  });
-  pi.on('agent_settled', (_event, ctx) => {
-    currentCtx = ctx;
-
-    if (!loop) {
-      pendingSettlements.length = 0;
-
-      return;
-    }
-
-    while (pendingSettlements.length > 0) {
-      const pending = pendingSettlements.shift();
-
-      if (!pending || pending.owner !== loop) continue;
-
-      const reply = pending.text ? voiceReply(pending.text) : undefined;
-
-      if (showBackendMessages && reply) {
-        pi.appendEntry(BACKEND_ENTRY_TYPE, reply.summary
-          ? { answer: reply.answer, summary: reply.summary, returnedToVoice: reply.returnedToVoice }
-          : { answer: reply.answer, returnedToVoice: reply.returnedToVoice });
-      }
-
-      loop.settled(reply?.returnedToVoice ? reply.answer : '');
-    }
-  });
   pi.on('session_shutdown', async () => {
     stopMenu?.();
     stopMenu = undefined;
-    await closeVoice();
-    turnOwner = undefined;
+    await runtime.stop();
+    piBridge.dispose();
     footerSlot.dispose();
-    lastFooterCtx = undefined;
-    lastFooterStatus = undefined;
+    lastFooterValue = undefined;
     currentCtx = undefined;
   });
 }

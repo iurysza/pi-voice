@@ -53,26 +53,15 @@ export default defineConfig({
   overrides: [
     {
       files: [
-        "src/context-carryover.ts",
-        "src/delegation-renderer.ts",
-        "src/delegation.ts",
-        "src/domain.ts",
-        "src/footer-slot.ts",
-        "src/gemini-live.ts",
-        "src/media.ts",
-        "src/openai-live.ts",
-        "src/overlay.ts",
-        "src/providers.ts",
-        "src/settings.ts",
-        "src/session.ts",
-        "src/text.ts",
-        "src/voice-session.ts",
+        "src/core/live-interactions.ts",
+        "src/core/prompt.ts",
+        "src/shell/**/*.ts",
         "extensions/voice.ts",
         "test/**/*.ts",
       ],
       rules: {
-        // These files cross Pi, WebSocket, SoX, or test-double boundaries. Each
-        // boundary already validates or narrows its value before domain use.
+        // Boundary files decode external Pi, WebSocket, JSON, or test-double inputs
+        // using Effect Schema before values cross into pure core reducers.
         "anti-slop/no-chained-type-assertions": "off",
         "anti-slop/no-known-value-widening": "off",
         "anti-slop/no-runtime-typeof": "off",

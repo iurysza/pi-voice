@@ -1,15 +1,15 @@
 {
   "name": "@iurysza/pi-voice",
   "version": "0.1.0",
-  "description": "Live voice control and coding-agent delegation for Pi (OpenAI Realtime and Gemini Live)",
+  "description": "Live full-duplex voice partner and coding-agent delegation for Pi (Gemini Live Interactions)",
   "license": "MIT",
   "type": "module",
   "keywords": [
     "pi-package",
     "pi",
     "voice",
-    "openai-realtime",
-    "gemini-live"
+    "gemini-live",
+    "gemini-live-duplex"
   ],
   "repository": {
     "type": "git",

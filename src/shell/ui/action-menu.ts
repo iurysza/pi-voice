@@ -1,7 +1,6 @@
 import { Key, matchesKey } from '@earendil-works/pi-tui';
 import { OVERLAY_FOOTER, OverlayFrame, isBackKey, isEnterKey, letterKey, type OverlayTheme } from './overlay.ts';
 
-/** Adapted from themed-agents ActionMenu / iurysza/pi-extensions leader-key item rendering. */
 export type ActionItem<T> = {
   readonly key: string;
   readonly label: string;

@@ -2,7 +2,6 @@ import type { Theme } from '@earendil-works/pi-coding-agent';
 import { Input, Key, matchesKey, truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
 import { withHerdrNavigationPassthrough } from './herdr-navigation.ts';
 
-/** Copied from themed-agents overlay.ts / iurysza/pi-extensions leader-key shared overlay. */
 export type OverlayTheme = Pick<Theme, 'fg' | 'bold'>;
 
 export type OverlayComponent = {
@@ -86,6 +85,8 @@ export function letterKey(data: string): string | undefined {
   if (data.length === 1 && data >= 'A' && data <= 'Z') return data.toLowerCase();
 
   if (data.length === 1 && data >= 'a' && data <= 'z') return data;
+
+  if (data.length === 1 && data >= '0' && data <= '9') return data;
 
   return undefined;
 }

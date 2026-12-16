@@ -1,22 +1,6 @@
 import { sliceByColumn, stripTerminalSequences, truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
+import type { VoiceStripView } from '../../core/view-model.ts';
 
-export type VoiceStripModel = {
-  phase: 'connecting' | 'active';
-  activity: string;
-  micLive: boolean;
-  micMuted: boolean;
-  micHistory: readonly number[];
-  speakerHistory: readonly number[];
-  muteHint: string | null;
-  animations: boolean;
-  startedAt: number;
-  /** True while Pi is actively streaming/sending a voice reply. */
-  streaming?: boolean;
-  /** Optional provider/model label rendered subtly on row 2 when space permits. */
-  providerLabel?: string;
-};
-
-/** Minimal slice of Pi's Theme. Palette roles map to Pi theme tokens below. */
 export interface ThemeLike {
   fg(color: string, text: string): string;
   bold(text: string): string;
@@ -38,10 +22,13 @@ const RESERVED = 14;
 
 const MAX_METER = 6;
 
-// Pi themes have no raw ANSI colours, so pick the closest semantic tokens.
 const RED = 'error';
 
 const CYAN = 'accent';
+
+const GREEN = 'success';
+
+const YELLOW = 'warning';
 
 const MAGENTA = 'syntaxKeyword';
 
@@ -70,21 +57,23 @@ function clipText(plain: string, maxWidth: number): string {
   return `${sliceByColumn(plain, 0, maxWidth - 1, true).trimEnd()}…`;
 }
 
-function spinnerFrame(model: VoiceStripModel, now: number): string {
+function spinnerFrame(model: VoiceStripView, nowMs: number): string {
   if (!model.animations) return '◌';
-  const frame = Math.max(0, Math.floor((now - model.startedAt) / FRAME_MS));
+  const frame = Math.max(0, Math.floor((nowMs - model.startedAtMs) / FRAME_MS));
 
   return SPINNER[frame % SPINNER.length] ?? '◌';
 }
 
-function marker(model: VoiceStripModel, now: number, theme: ThemeLike): string {
+function marker(model: VoiceStripView, nowMs: number, theme: ThemeLike): string {
   const live = model.micLive && !model.micMuted;
 
   if (model.phase === 'connecting') {
-    const glyph = spinnerFrame(model, now);
+    const glyph = spinnerFrame(model, nowMs);
 
     return live ? theme.bold(theme.fg(RED, glyph)) : theme.fg(CYAN, glyph);
   }
+
+  if (model.phase === 'error') return theme.bold(theme.fg(RED, '✕'));
 
   return live ? theme.bold(theme.fg(RED, '●')) : theme.fg(GREY, '◌');
 }
@@ -94,7 +83,7 @@ function meter(samples: readonly number[], width: number, color: string, flat: b
   const padded = [...Array<number>(width - tail.length).fill(0), ...tail];
 
   return padded
-    .map((intensity) => {
+    .map(intensity => {
       const clamped = Math.min(255, Math.max(0, Math.round(intensity)));
       const height = flat ? 0 : Math.ceil((clamped * 7) / 255);
 
@@ -103,15 +92,16 @@ function meter(samples: readonly number[], width: number, color: string, flat: b
     .join('');
 }
 
-export function renderVoiceStrip(model: VoiceStripModel, width: number, now: number, theme: ThemeLike): [string, string] {
-  if (width <= 0) return ['', ''];
+export function renderVoiceStrip(model: VoiceStripView, width: number, nowMs: number, theme: ThemeLike): string[] {
+  if (width <= 0) return [];
 
   const available = Math.max(0, width - 2);
   const connecting = model.phase === 'connecting';
+  const isError = model.phase === 'error' || model.activity.startsWith('error:');
   const cleanActivity = inlineText(model.activity);
-  const streamingSpin = model.streaming && model.phase === 'active' && model.animations ? ` ${spinnerFrame(model, now)}` : '';
-  const activityPlain = cleanActivity ? ` ${cleanActivity}${streamingSpin}` : '';
-  const markerText = marker(model, now, theme);
+  const cleanPill = model.taskPill ? inlineText(model.taskPill) : '';
+  const activityPlain = cleanActivity ? ` ${cleanActivity}` : '';
+  const markerText = marker(model, nowMs, theme);
   const label = theme.fg(GREY, 'voice ');
   const cleanHint = model.muteHint === null ? null : inlineText(model.muteHint);
 
@@ -120,14 +110,12 @@ export function renderVoiceStrip(model: VoiceStripModel, width: number, now: num
     : `${cleanHint.replaceAll(' + ', '+')} ${model.micMuted ? 'unmute' : 'mute  '}`;
 
   const fullControls = `${mute}   /voice stop`;
-  const isError = cleanActivity.startsWith('error:');
   const canMute = !isError && (!connecting || model.micLive || model.micMuted);
 
-  let showActivity = activityPlain.length > 0;
-  let activityToShow = activityPlain;
   const baseWidth = 6 + 1;
-  let statusWidth = baseWidth + visibleWidth(activityToShow);
+  let statusWidth = baseWidth + visibleWidth(activityPlain);
   const fullWidth = visibleWidth(fullControls);
+  let showActivity = activityPlain.length > 0;
 
   if (canMute && available < statusWidth + fullWidth + 1 && available >= 6 + fullWidth + 2) {
     showActivity = false;
@@ -143,19 +131,30 @@ export function renderVoiceStrip(model: VoiceStripModel, width: number, now: num
     const activityBudget = available - baseWidth - controlsWidth - 2;
 
     if (showActivity && isError && activityBudget >= 8) {
-      activityToShow = ` ${clipText(cleanActivity, activityBudget)}`;
-      statusWidth = baseWidth + visibleWidth(activityToShow);
-      status = label + markerText + theme.fg(RED, activityToShow);
+      const clipped = ` ${clipText(cleanActivity, activityBudget)}`;
+      statusWidth = baseWidth + visibleWidth(clipped);
+      status = label + markerText + theme.fg(RED, clipped);
     } else {
       status = theme.fg(GREY, 'voice');
       statusWidth = 5;
     }
   } else {
     const styledActivity = showActivity
-      ? (isError ? theme.fg(RED, activityToShow) : activityToShow)
+      ? (isError ? theme.fg(RED, activityPlain) : activityPlain)
       : '';
 
     status = label + markerText + styledActivity;
+
+    if (cleanPill) {
+      const pillBudget = available - statusWidth - controlsWidth - 4;
+
+      if (pillBudget >= 10) {
+        const clippedPill = clipText(cleanPill, pillBudget);
+        const pillText = ` [${clippedPill}]`;
+        status += theme.fg(YELLOW, pillText);
+        statusWidth += visibleWidth(pillText);
+      }
+    }
   }
 
   const pad = ' '.repeat(Math.max(0, available - statusWidth - controlsWidth));
@@ -166,29 +165,44 @@ export function renderVoiceStrip(model: VoiceStripModel, width: number, now: num
   let row2 = ` ${theme.fg(GREY, '  mic ')}${meter(model.micHistory, meterWidth, CYAN, model.micMuted || !model.micLive, theme)}`
     + `${theme.fg(GREY, '  pi ')}${meter(model.speakerHistory, meterWidth, MAGENTA, false, theme)}`;
 
-  const providerClean = model.providerLabel ? inlineText(model.providerLabel) : '';
+  const rightMeta = [model.modeLabel, model.costReadout].flatMap(value => value ? [inlineText(value)] : []).join(' · ');
 
-  if (providerClean) {
+  if (rightMeta) {
     const leftWidth = visibleWidth(row2);
-    const providerWidth = visibleWidth(providerClean);
+    const metaWidth = visibleWidth(rightMeta);
     const targetRight = Math.max(0, width - 1);
 
-    if (leftWidth + 2 + providerWidth <= targetRight) {
-      row2 = `${row2}${' '.repeat(targetRight - leftWidth - providerWidth)}${theme.fg(GREY, providerClean)}`;
+    if (leftWidth + 2 + metaWidth <= targetRight) {
+      row2 = `${row2}${' '.repeat(targetRight - leftWidth - metaWidth)}${theme.fg(GREY, rightMeta)}`;
     }
   }
 
-  return [truncateToWidth(row1, width, '…'), truncateToWidth(row2, width, '…')];
+  const lines = [truncateToWidth(row1, width, '…'), truncateToWidth(row2, width, '…')];
+
+  for (const caption of model.captions.slice(0, 2)) {
+    const cleanText = inlineText(caption.text);
+
+    if (!cleanText) continue;
+    const prefix = caption.source === 'user' ? 'You: ' : 'Voice: ';
+    const prefixColor = caption.source === 'user' ? CYAN : GREEN;
+    const textBudget = Math.max(0, width - 3 - visibleWidth(prefix));
+
+    if (textBudget <= 0) continue;
+    const clipped = clipText(cleanText, textBudget);
+    const styledText = caption.interim ? theme.fg(GREY, clipped) : clipped;
+    lines.push(truncateToWidth(`   ${theme.fg(prefixColor, prefix)}${styledText}`, width, '…'));
+  }
+
+  return lines;
 }
 
-function needsAnimation(model: VoiceStripModel): boolean {
+function needsAnimation(model: VoiceStripView): boolean {
   if (!model.animations) return false;
 
-  // VoiceLoop already pushes meter updates every 100 ms; only animate locally for spinners.
-  return model.phase === 'connecting' || model.streaming === true;
+  return model.phase === 'connecting';
 }
 
-export function stripWidget(model: () => VoiceStripModel | undefined): WidgetFactory {
+export function stripWidget(model: () => VoiceStripView | undefined): WidgetFactory {
   return (tui, theme) => {
     let timer: ReturnType<typeof setInterval> | undefined;
     let disposed = false;
@@ -210,7 +224,7 @@ export function stripWidget(model: () => VoiceStripModel | undefined): WidgetFac
       tui.requestRender();
     };
 
-    const ensure = (current: VoiceStripModel) => {
+    const ensure = (current: VoiceStripView) => {
       if (disposed || timer !== undefined || !needsAnimation(current)) return;
       timer = setInterval(tick, FRAME_MS);
       timer.unref?.();
@@ -223,7 +237,7 @@ export function stripWidget(model: () => VoiceStripModel | undefined): WidgetFac
         if (!current) return [];
         ensure(current);
 
-        return [...renderVoiceStrip(current, width, Date.now(), theme)];
+        return renderVoiceStrip(current, width, Date.now(), theme);
       },
       invalidate() {},
       dispose() {

@@ -1,6 +1,9 @@
 import { Option, Predicate, Schema } from 'effect';
 
-const TextPart = Schema.Struct({ text: Schema.optionalKey(Schema.String) });
+const TextPart = Schema.Struct({
+  type: Schema.optionalKey(Schema.String),
+  text: Schema.optionalKey(Schema.String),
+});
 
 function textFromContent(value: unknown): string {
   if (Predicate.isString(value)) return value;
@@ -8,7 +11,20 @@ function textFromContent(value: unknown): string {
 
   if (Option.isNone(parts)) return '';
 
-  return parts.value.map(part => Predicate.isString(part) ? part : part.text ?? '').filter(Boolean).join(' ');
+  const texts: string[] = [];
+
+  for (const part of parts.value) {
+    if (Predicate.isString(part)) {
+      if (part) texts.push(part);
+      continue;
+    }
+
+    if (part.type !== undefined && part.type !== 'text') continue;
+
+    if (part.text) texts.push(part.text);
+  }
+
+  return texts.join('\n\n');
 }
 
 const Message = Schema.Struct({
@@ -59,6 +75,24 @@ export function extractAssistantText(event: unknown): string {
   }
 
   return textFromMessage(event);
+}
+
+export function extractLastAssistantMessage(event: unknown): object | undefined {
+  const payload = Schema.decodeUnknownOption(Schema.Struct({
+    messages: Schema.optionalKey(Schema.Array(Schema.Unknown)),
+  }))(event);
+
+  if (Option.isNone(payload)) return undefined;
+  const messages = payload.value.messages ?? [];
+
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const raw = messages[index];
+    const message = Schema.decodeUnknownOption(Message)(raw);
+
+    if (Option.isSome(message) && message.value.role === 'assistant' && Predicate.isObject(raw)) return raw;
+  }
+
+  return undefined;
 }
 
 export function extractSpeakableAssistant(event: unknown): string | undefined {

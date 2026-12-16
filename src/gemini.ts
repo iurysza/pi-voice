@@ -159,6 +159,37 @@ function messageFrom(payload: unknown): Option.Option<typeof ServerMessage.Type>
   return Schema.decodeUnknownOption(ServerMessage)(payload);
 }
 
+function sanitizeTranscriptChunk(text: string): string {
+  // Normalize CRLF/CR to LF and drop NUL / non-whitespace C0 controls that break terminal rendering.
+  const normalized = text.replace(/\r\n?/g, '\n');
+  let clean = '';
+
+  for (let index = 0; index < normalized.length; index += 1) {
+    const code = normalized.charCodeAt(index);
+
+    if (code === 0x0a || code === 0x09 || (code > 0x1f && code !== 0x7f)) clean += normalized[index];
+  }
+
+  return clean;
+}
+
+function mergeTranscriptChunk(current: string, incoming: string, finished: boolean): { readonly next: string; readonly delta: string } {
+  if (!incoming) return { next: current, delta: '' };
+
+  if (!current) return { next: incoming, delta: incoming };
+
+  // Some Gemini Live frames resend the accumulated transcript on `finished: true` or cumulative updates.
+  if (finished && incoming.trim() === current.trim()) return { next: current, delta: '' };
+
+  if ((finished || current.includes(' ') || current.length >= 16) && incoming.length > current.length && incoming.startsWith(current)) {
+    const delta = incoming.slice(current.length);
+
+    return { next: incoming, delta };
+  }
+
+  return { next: `${current}${incoming}`, delta: incoming };
+}
+
 /** Stateful because Gemini streams transcripts as chunks and closes them with `finished` or `turnComplete`. */
 export class GeminiDecoder {
   private input = '';
@@ -189,8 +220,10 @@ export class GeminiDecoder {
       const heard = content.inputTranscription;
 
       if (heard?.text) {
-        this.input += heard.text;
-        events.push({ type: 'input_transcript_delta', delta: heard.text });
+        const merged = mergeTranscriptChunk(this.input, sanitizeTranscriptChunk(heard.text), heard.finished === true);
+        this.input = merged.next;
+
+        if (merged.delta) events.push({ type: 'input_transcript_delta', delta: merged.delta });
       }
 
       if (heard?.finished) events.push(...this.closeInput());
@@ -209,8 +242,11 @@ export class GeminiDecoder {
       const said = content.outputTranscription;
 
       if (said?.text) {
-        this.output += said.text;
-        events.push({ type: 'output_transcript_delta', delta: said.text });
+        events.push(...this.closeInput());
+        const merged = mergeTranscriptChunk(this.output, sanitizeTranscriptChunk(said.text), said.finished === true);
+        this.output = merged.next;
+
+        if (merged.delta) events.push({ type: 'output_transcript_delta', delta: merged.delta });
       }
 
       if (said?.finished) events.push(...this.closeOutput());

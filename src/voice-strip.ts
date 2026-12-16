@@ -1,4 +1,4 @@
-import { truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
+import { sliceByColumn, stripTerminalSequences, truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
 
 export type VoiceStripModel = {
   phase: 'connecting' | 'active';
@@ -10,6 +10,10 @@ export type VoiceStripModel = {
   muteHint: string | null;
   animations: boolean;
   startedAt: number;
+  /** True while Pi is actively streaming/sending a voice reply. */
+  streaming?: boolean;
+  /** Optional provider/model label rendered subtly on row 2 when space permits. */
+  providerLabel?: string;
 };
 
 /** Minimal slice of Pi's Theme. Palette roles map to Pi theme tokens below. */
@@ -42,6 +46,29 @@ const CYAN = 'accent';
 const MAGENTA = 'syntaxKeyword';
 
 const GREY = 'dim';
+
+function inlineText(value: string): string {
+  const withoutAnsi = stripTerminalSequences(value).replace(/[\r\n\t]+/g, ' ');
+  let clean = '';
+
+  for (let index = 0; index < withoutAnsi.length; index += 1) {
+    const code = withoutAnsi.charCodeAt(index);
+
+    if (code > 0x1f && code !== 0x7f) clean += withoutAnsi[index];
+  }
+
+  return clean.replace(/\s+/g, ' ').trim();
+}
+
+function clipText(plain: string, maxWidth: number): string {
+  if (maxWidth <= 0 || !plain) return '';
+
+  if (visibleWidth(plain) <= maxWidth) return plain;
+
+  if (maxWidth === 1) return '…';
+
+  return `${sliceByColumn(plain, 0, maxWidth - 1, true).trimEnd()}…`;
+}
 
 function spinnerFrame(model: VoiceStripModel, now: number): string {
   if (!model.animations) return '◌';
@@ -77,26 +104,34 @@ function meter(samples: readonly number[], width: number, color: string, flat: b
 }
 
 export function renderVoiceStrip(model: VoiceStripModel, width: number, now: number, theme: ThemeLike): [string, string] {
+  if (width <= 0) return ['', ''];
+
   const available = Math.max(0, width - 2);
   const connecting = model.phase === 'connecting';
-  const activityText = ` ${model.activity}`;
+  const cleanActivity = inlineText(model.activity);
+  const streamingSpin = model.streaming && model.phase === 'active' && model.animations ? ` ${spinnerFrame(model, now)}` : '';
+  const activityPlain = cleanActivity ? ` ${cleanActivity}${streamingSpin}` : '';
   const markerText = marker(model, now, theme);
   const label = theme.fg(GREY, 'voice ');
+  const cleanHint = model.muteHint === null ? null : inlineText(model.muteHint);
 
-  const mute = model.muteHint === null
+  const mute = cleanHint === null
     ? '/voice mute'
-    : `${model.muteHint.replaceAll(' + ', '+')} ${model.micMuted ? 'unmute' : 'mute  '}`;
+    : `${cleanHint.replaceAll(' + ', '+')} ${model.micMuted ? 'unmute' : 'mute  '}`;
 
   const fullControls = `${mute}   /voice stop`;
-  const canMute = !connecting || model.micLive || model.micMuted;
+  const isError = cleanActivity.startsWith('error:');
+  const canMute = !isError && (!connecting || model.micLive || model.micMuted);
 
-  let showActivity = true;
-  let statusWidth = 6 + 1 + visibleWidth(activityText);
+  let showActivity = activityPlain.length > 0;
+  let activityToShow = activityPlain;
+  const baseWidth = 6 + 1;
+  let statusWidth = baseWidth + visibleWidth(activityToShow);
   const fullWidth = visibleWidth(fullControls);
 
   if (canMute && available < statusWidth + fullWidth + 1 && available >= 6 + fullWidth + 2) {
     showActivity = false;
-    statusWidth = 6 + 1;
+    statusWidth = baseWidth;
   }
 
   const controls = canMute && available > statusWidth + fullWidth ? fullControls : '/voice stop';
@@ -105,10 +140,22 @@ export function renderVoiceStrip(model: VoiceStripModel, width: number, now: num
   let status: string;
 
   if (available < statusWidth + controlsWidth + 1) {
-    status = theme.fg(GREY, 'voice');
-    statusWidth = 5;
+    const activityBudget = available - baseWidth - controlsWidth - 2;
+
+    if (showActivity && isError && activityBudget >= 8) {
+      activityToShow = ` ${clipText(cleanActivity, activityBudget)}`;
+      statusWidth = baseWidth + visibleWidth(activityToShow);
+      status = label + markerText + theme.fg(RED, activityToShow);
+    } else {
+      status = theme.fg(GREY, 'voice');
+      statusWidth = 5;
+    }
   } else {
-    status = label + markerText + (showActivity ? activityText : '');
+    const styledActivity = showActivity
+      ? (isError ? theme.fg(RED, activityToShow) : activityToShow)
+      : '';
+
+    status = label + markerText + styledActivity;
   }
 
   const pad = ' '.repeat(Math.max(0, available - statusWidth - controlsWidth));
@@ -116,22 +163,29 @@ export function renderVoiceStrip(model: VoiceStripModel, width: number, now: num
 
   const meterWidth = Math.min(MAX_METER, Math.floor(Math.max(0, available - RESERVED) / 2));
 
-  const row2 = ` ${theme.fg(GREY, '  mic ')}${meter(model.micHistory, meterWidth, CYAN, model.micMuted || !model.micLive, theme)}`
+  let row2 = ` ${theme.fg(GREY, '  mic ')}${meter(model.micHistory, meterWidth, CYAN, model.micMuted || !model.micLive, theme)}`
     + `${theme.fg(GREY, '  pi ')}${meter(model.speakerHistory, meterWidth, MAGENTA, false, theme)}`;
 
-  return [truncateToWidth(row1, width), truncateToWidth(row2, width)];
-}
+  const providerClean = model.providerLabel ? inlineText(model.providerLabel) : '';
 
-function flat(model: VoiceStripModel): boolean {
-  const micFlat = model.micMuted || !model.micLive || model.micHistory.every((v) => v === 0);
+  if (providerClean) {
+    const leftWidth = visibleWidth(row2);
+    const providerWidth = visibleWidth(providerClean);
+    const targetRight = Math.max(0, width - 1);
 
-  return micFlat && model.speakerHistory.every((v) => v === 0);
+    if (leftWidth + 2 + providerWidth <= targetRight) {
+      row2 = `${row2}${' '.repeat(targetRight - leftWidth - providerWidth)}${theme.fg(GREY, providerClean)}`;
+    }
+  }
+
+  return [truncateToWidth(row1, width, '…'), truncateToWidth(row2, width, '…')];
 }
 
 function needsAnimation(model: VoiceStripModel): boolean {
   if (!model.animations) return false;
 
-  return model.phase === 'connecting' || !flat(model);
+  // VoiceLoop already pushes meter updates every 100 ms; only animate locally for spinners.
+  return model.phase === 'connecting' || model.streaming === true;
 }
 
 export function stripWidget(model: () => VoiceStripModel | undefined): WidgetFactory {

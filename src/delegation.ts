@@ -42,6 +42,20 @@ export function unescapeXml(input: string): string {
   return input.replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
 }
 
+function trimHighSurrogate(text: string): string {
+  if (text.length === 0) return text;
+  const last = text.charCodeAt(text.length - 1);
+
+  return last >= 0xd800 && last <= 0xdbff ? text.slice(0, -1) : text;
+}
+
+function trimLowSurrogate(text: string): string {
+  if (text.length === 0) return text;
+  const first = text.charCodeAt(0);
+
+  return first >= 0xdc00 && first <= 0xdfff ? text.slice(1) : text;
+}
+
 function boundField(input: string, retain: 'start' | 'end'): string {
   const escaped = escapeXml(input);
 
@@ -53,14 +67,14 @@ function boundField(input: string, retain: 'start' | 'end'): string {
 
     while (end > 0 && Buffer.byteLength(escaped.slice(0, end), 'utf8') > budget) end -= 1;
 
-    return `${escaped.slice(0, end)}${TRUNCATION}`;
+    return `${trimHighSurrogate(escaped.slice(0, end))}${TRUNCATION}`;
   }
 
   let start = 0;
 
   while (start < escaped.length && Buffer.byteLength(escaped.slice(start), 'utf8') > budget) start += 1;
 
-  return `${TRUNCATION}${escaped.slice(start)}`;
+  return `${TRUNCATION}${trimLowSurrogate(escaped.slice(start))}`;
 }
 
 export function wrapDelegation(input: { readonly request: string; readonly summary?: string; readonly source?: string }): string {
@@ -82,7 +96,7 @@ export function delegationContentForModel(content: string, offerFormat: boolean)
 }
 
 function xmlField(inner: string, name: string): string | undefined {
-  return inner.match(new RegExp(`<${name}>([\\s\\S]*?)<\\/${name}>`))?.[1];
+  return inner.match(new RegExp(`<${name}\\s*>([\\s\\S]*?)<\\/${name}\\s*>`))?.[1];
 }
 
 export function parseDelegation(text: string): Option.Option<DelegationFields> {
@@ -107,8 +121,85 @@ export function isPrivateAgentText(text: string): boolean {
   return value.startsWith('[ANALYSIS]') || value.startsWith('[COMMENTARY]');
 }
 
+const VOICE_RESULT_OPEN = /<voice_result\s*>/g;
+
+const VOICE_RESULT_BLOCK = /<voice_result\s*>([\s\S]*?)<\/voice_result\s*>/g;
+
+const PARTIAL_OPEN_TAGS = ['<voice_result>'] as const;
+
+const PARTIAL_CLOSE_TAGS = ['</answer>', '</voice_result>', '<summary>', '</summary>', '<answer>'] as const;
+
+type FenceSpan = { readonly start: number; readonly end: number };
+
+function fencedCodeSpans(text: string): FenceSpan[] {
+  const spans: FenceSpan[] = [];
+  let index = 0;
+  let openStart = -1;
+  let fenceChar = '';
+  let fenceLen = 0;
+
+  while (index <= text.length) {
+    const nl = text.indexOf('\n', index);
+    const lineEnd = nl === -1 ? text.length : nl;
+    const line = text.slice(index, lineEnd);
+    const match = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+
+    if (match) {
+      const marker = match[1]!;
+
+      if (openStart === -1) {
+        openStart = index;
+        fenceChar = marker[0]!;
+        fenceLen = marker.length;
+      } else if (marker[0] === fenceChar && marker.length >= fenceLen && /^\s{0,3}(`{3,}|~{3,})\s*$/.test(line)) {
+        spans.push({ start: openStart, end: lineEnd });
+        openStart = -1;
+      }
+    }
+
+    if (nl === -1) break;
+    index = nl + 1;
+  }
+
+  if (openStart !== -1) spans.push({ start: openStart, end: text.length });
+
+  return spans;
+}
+
+function insideSpans(offset: number, spans: readonly FenceSpan[]): boolean {
+  return spans.some(span => offset >= span.start && offset < span.end);
+}
+
+function stripTrailingTagPrefix(text: string, tags: readonly string[]): string {
+  const lastLt = text.lastIndexOf('<');
+
+  if (lastLt === -1) return text;
+  const tail = text.slice(lastLt);
+
+  if (tail.includes('>') || tail.includes('\n')) return text;
+
+  if (tags.some(tag => tag.startsWith(tail))) return text.slice(0, lastLt);
+
+  return text;
+}
+
+function extractOpenAnswer(inner: string, isStreaming: boolean): string {
+  const closed = xmlField(inner, 'answer');
+
+  if (closed !== undefined) return closed.trim();
+  const openMatch = /<answer\s*>/.exec(inner);
+
+  if (!openMatch) return '';
+  let body = inner.slice(openMatch.index + openMatch[0].length);
+
+  if (isStreaming) body = stripTrailingTagPrefix(body, PARTIAL_CLOSE_TAGS);
+
+  return body.replace(/^\r?\n/, '').trimEnd();
+}
+
 function voiceResultBlock(text: string): { summary?: string; answer: string } | undefined {
-  const blocks = [...text.matchAll(/<voice_result>([\s\S]*?)<\/voice_result>/g)];
+  const spans = fencedCodeSpans(text);
+  const blocks = [...text.matchAll(VOICE_RESULT_BLOCK)].filter(match => !insideSpans(match.index, spans));
   const inner = blocks.at(-1)?.[1];
 
   if (inner === undefined) return undefined;
@@ -120,14 +211,88 @@ function voiceResultBlock(text: string): { summary?: string; answer: string } | 
   return summary ? { summary, answer } : { answer };
 }
 
+function joinReplyParts(parts: readonly string[]): string {
+  const nonEmpty: string[] = [];
+
+  for (const part of parts) {
+    const trimmed = part.trim();
+
+    if (trimmed) nonEmpty.push(trimmed);
+  }
+
+  return nonEmpty.join('\n\n');
+}
+
+/**
+ * Formats an assistant reply for the Pi chat transcript, hiding `<voice_result>` wrapper tags both
+ * while streaming (including partial opening/closing tag fragments and unclosed `<answer>` blocks)
+ * and once settled. Code fences containing `<voice_result>` examples are left untouched.
+ */
+export function displayedStreamingReply(text: string, isStreaming = false): string {
+  if (!text.includes('<')) return text;
+  const spans = fencedCodeSpans(text);
+  const segments: string[] = [];
+  let cursor = 0;
+  let matchedAny = false;
+
+  for (const match of text.matchAll(VOICE_RESULT_BLOCK)) {
+    if (insideSpans(match.index, spans)) continue;
+    matchedAny = true;
+    const before = text.slice(cursor, match.index);
+
+    if (before.trim()) segments.push(before.trimEnd());
+    const inner = match[1] ?? '';
+    const answer = xmlField(inner, 'answer')?.trim();
+    const fallback = !answer && !isStreaming ? xmlField(inner, 'summary')?.trim() : undefined;
+
+    if (answer) segments.push(answer);
+    else if (fallback) segments.push(fallback);
+    cursor = match.index + match[0].length;
+  }
+
+  const tail = text.slice(cursor);
+  let openMatch: RegExpExecArray | undefined;
+
+  for (const candidate of tail.matchAll(VOICE_RESULT_OPEN)) {
+    if (!insideSpans(cursor + candidate.index, spans)) {
+      openMatch = candidate;
+      break;
+    }
+  }
+
+  if (openMatch) {
+    matchedAny = true;
+    const before = tail.slice(0, openMatch.index);
+
+    if (before.trim()) segments.push(before.trimEnd());
+    const inner = tail.slice(openMatch.index + openMatch[0].length);
+    const partialAnswer = extractOpenAnswer(inner, isStreaming);
+
+    if (partialAnswer) segments.push(partialAnswer);
+
+    return joinReplyParts(segments);
+  }
+
+  if (matchedAny) {
+    const cleanedTail = isStreaming ? stripTrailingTagPrefix(tail, PARTIAL_OPEN_TAGS) : tail;
+
+    if (cleanedTail.trim()) segments.push(cleanedTail.trim());
+
+    return joinReplyParts(segments);
+  }
+
+  if (isStreaming && !insideSpans(text.length - 1, spans)) {
+    const stripped = stripTrailingTagPrefix(text, PARTIAL_OPEN_TAGS);
+
+    if (stripped !== text) return stripped.trimEnd();
+  }
+
+  return text;
+}
+
 /** Text shown in the transcript: the answer alone when a voice_result block is present. */
 export function displayedReply(text: string): string {
-  const structured = voiceResultBlock(text);
-
-  if (!structured) return text;
-  const before = text.slice(0, text.search(/<voice_result>/)).trimEnd();
-
-  return before ? `${before}\n\n${structured.answer}` : structured.answer;
+  return displayedStreamingReply(text, false);
 }
 
 export function voiceReply(text: string): VoiceReply | undefined {

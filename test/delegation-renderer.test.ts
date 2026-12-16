@@ -13,20 +13,21 @@ const theme = {
   bold: (text: string) => text,
 };
 
-function message(content: string) {
-  return { role: 'custom' as const, customType: DELEGATION_CUSTOM_TYPE, content, display: true, timestamp: 0 };
+function message(content: string, details?: Record<string, unknown>) {
+  return { role: 'custom' as const, customType: DELEGATION_CUSTOM_TYPE, content, display: true, details, timestamp: 0 };
 }
 
 test('collapsed handoff shows the summary and expansion shows the exact request', () => {
   const request = 'Show short summaries on collapsed rows and the full request when expanded.';
   const content = wrapDelegation({ request, summary: 'Polish voice message previews', source: 'transcript_tail_flush' });
   const expanded = renderDelegation(message(content), { expanded: true, outputPad: 0, ...hints }, theme).render(200).map(line => line.trimEnd());
-  assert.equal(expanded[0]?.trim(), ' pi-voice Polish voice message previews');
-  assert.equal(expanded.slice(1).join('\n'), request);
+  assert.match(expanded[0] ?? '', /^▎  pi-voice  Polish voice message previews\s+tail flush$/);
+  assert.equal(expanded[1], '▎');
+  assert.equal(expanded.slice(2).join('\n'), `▎ ${request}`);
   assert.equal(expanded.join('\n').includes('<realtime_delegation>'), false);
   assert.equal(expanded.join('\n').includes('voice_reply_format'), false);
   const collapsed = renderDelegation(message(content), { expanded: false, outputPad: 0, ...hints }, theme).render(200).join('\n');
-  assert.match(collapsed, / pi-voice Polish voice message previews/);
+  assert.match(collapsed, /▎  pi-voice  Polish voice message previews/);
   assert.equal(collapsed.includes(request), false);
 });
 
@@ -38,7 +39,7 @@ test('handoff previews wrap to at most two lines and reply previews stay on one'
     const rows = renderDelegation(message(content), { expanded: false, outputPad: 1, ...hints }, theme).render(width);
     assert.ok(rows.length >= 1 && rows.length <= 2);
     assert.ok(rows.every(row => visibleWidth(row) <= width));
-    assert.match(rows[0] ?? '', / pi-voice/);
+    assert.match(rows[0] ?? '', /▎  pi-voice/);
   }
 
   const reply = renderBackend({
@@ -54,9 +55,9 @@ test('a missing summary falls back to the request without dropping it', () => {
   const request = 'List the files in src';
   const content = wrapDelegation({ request });
   const collapsed = renderDelegation(message(content), { expanded: false, outputPad: 0, ...hints }, theme).render(200).join('\n');
-  assert.match(collapsed, new RegExp(` pi-voice ${request}`));
-  const expanded = renderDelegation(message(content), { expanded: true, outputPad: 0, ...hints }, theme).render(200).slice(1).map(line => line.trimEnd()).join('\n');
-  assert.equal(expanded, request);
+  assert.match(collapsed, new RegExp(`▎  pi-voice  ${request}`));
+  const expanded = renderDelegation(message(content), { expanded: true, outputPad: 0, ...hints }, theme).render(200).slice(2).map(line => line.trimEnd()).join('\n');
+  assert.equal(expanded, `▎ ${request}`);
 });
 
 test('collapsed and expanded rows use the completed-tool background', () => {
@@ -83,18 +84,19 @@ test('collapsed and expanded rows use the completed-tool background', () => {
 
 test('backend cards preview the summary and expand to the exact returned payload', () => {
   const expanded = renderBackend({ data: { summary: 'Tests passed', answer: 'tests passed', returnedToVoice: true } }, { expanded: true, outputPad: 0, ...hints }, theme).render(200).map(line => line.trimEnd());
-  assert.equal(expanded[0]?.trim(), ' pi-voice Tests passed');
-  assert.equal(expanded.slice(1).join('\n'), '[BACKEND] tests passed');
+  assert.match(expanded[0] ?? '', /^▎  pi-voice  Tests passed\s+reply$/);
+  assert.equal(expanded[1], '▎');
+  assert.equal(expanded.slice(2).join('\n'), '▎ [BACKEND] tests passed');
   const collapsed = renderBackend({ data: { summary: 'Tests passed', answer: 'tests passed', returnedToVoice: true } }, { expanded: false }, theme).render(200).join('\n');
-  assert.match(collapsed, / pi-voice Tests passed/);
+  assert.match(collapsed, /▎  pi-voice  Tests passed/);
   assert.equal(collapsed.includes('[BACKEND]'), false);
 });
 
 test('an answer withheld from Voice is labeled as withheld and keeps the full text', () => {
   const answer = 'The full result stays in Pi.';
   const expanded = renderBackend({ data: { summary: 'Too long to speak', answer, returnedToVoice: false } }, { expanded: true, outputPad: 0, ...hints }, theme).render(200).map(line => line.trimEnd());
-  assert.equal(expanded[0]?.trim(), ' pi-voice Too long to speak');
-  assert.match(expanded.slice(1).join('\n'), /Not returned to Voice/);
+  assert.match(expanded[0] ?? '', /^▎  pi-voice  Too long to speak\s+withheld$/);
+  assert.match(expanded.slice(2).join('\n'), /Not returned to Voice/);
   assert.equal(expanded.join('\n').includes('[BACKEND]'), false);
-  assert.equal(expanded.at(-1), answer);
+  assert.equal(expanded.at(-1), `▎ ${answer}`);
 });

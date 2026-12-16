@@ -55,9 +55,10 @@ export class ActionMenu<T> {
     if (index >= 0) this.select(index);
   }
   render(width: number): string[] {
+    if (width <= 0) return [];
     const th = this.theme;
     const frame = new OverlayFrame(width, th);
-    const lines = [frame.top(), frame.row(th.fg('accent', th.bold(this.title)))];
+    const lines = [frame.top(), frame.rowTruncated(th.fg('accent', th.bold(this.title)))];
 
     if (this.options.subtitle) lines.push(frame.rowTruncated(th.fg('dim', this.options.subtitle)));
 
@@ -68,7 +69,7 @@ export class ActionMenu<T> {
 
     if (this.options.body?.length) lines.push(frame.separator());
 
-    if (!this.items.length) lines.push(frame.row(th.fg('muted', '  (no items)')));
+    if (!this.items.length) lines.push(frame.rowTruncated(th.fg('muted', '  (no items)')));
 
     for (let index = 0; index < this.items.length; index++) {
       const item = this.items[index]!;
@@ -79,7 +80,7 @@ export class ActionMenu<T> {
       lines.push(frame.rowTruncated(`${current ? '> ' : '  '}${badge} ${label}${description}`));
     }
 
-    lines.push(frame.separator(), frame.row(th.fg('dim', this.options.footer ?? OVERLAY_FOOTER)), frame.bottom());
+    lines.push(frame.separator(), frame.rowTruncated(th.fg('dim', this.options.footer ?? OVERLAY_FOOTER)), frame.bottom());
 
     return lines;
   }

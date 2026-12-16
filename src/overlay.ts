@@ -28,6 +28,10 @@ export const VOICE_OVERLAY = { overlay: true, overlayOptions: { anchor: 'center'
 
 export const OVERLAY_FOOTER = 'Press a key · ↑↓ or Ctrl+J/K · Enter select · Esc close';
 
+function sanitizeOverlayInline(text: string): string {
+  return text.replace(/[\r\n]+/g, ' ');
+}
+
 export function padToWidth(text: string, length: number): string {
   return text + ' '.repeat(Math.max(0, length - visibleWidth(text)));
 }
@@ -37,15 +41,33 @@ export class OverlayFrame {
   readonly innerWidth: number;
   private readonly hLine: string;
   constructor(terminalWidth: number, private readonly theme: OverlayTheme, maxWidth = 80) {
-    this.width = Math.max(8, Math.min(terminalWidth, maxWidth));
-    this.innerWidth = Math.max(1, this.width - 4);
-    this.hLine = '─'.repeat(this.width - 2);
+    this.width = Math.max(0, Math.min(terminalWidth, maxWidth));
+    this.innerWidth = Math.max(0, this.width - 4);
+    this.hLine = '─'.repeat(Math.max(0, this.width - 2));
   }
-  top(): string { return this.theme.fg('border', `╭${this.hLine}╮`); }
-  separator(): string { return this.theme.fg('border', `├${this.hLine}┤`); }
-  bottom(): string { return this.theme.fg('border', `╰${this.hLine}╯`); }
-  row(content: string): string { return this.theme.fg('border', '│') + ' ' + padToWidth(content, this.innerWidth) + ' ' + this.theme.fg('border', '│'); }
-  rowTruncated(content: string): string { return this.row(truncateToWidth(content, this.innerWidth)); }
+  top(): string {
+    if (this.width < 2) return '';
+
+    return this.theme.fg('border', `╭${this.hLine}╮`);
+  }
+  separator(): string {
+    if (this.width < 2) return '';
+
+    return this.theme.fg('border', `├${this.hLine}┤`);
+  }
+  bottom(): string {
+    if (this.width < 2) return '';
+
+    return this.theme.fg('border', `╰${this.hLine}╯`);
+  }
+  row(content: string): string {
+    const clean = sanitizeOverlayInline(content);
+
+    if (this.width < 4) return truncateToWidth(clean, this.width, '');
+
+    return this.theme.fg('border', '│') + ' ' + padToWidth(truncateToWidth(clean, this.innerWidth), this.innerWidth) + ' ' + this.theme.fg('border', '│');
+  }
+  rowTruncated(content: string): string { return this.row(content); }
 }
 
 export function isCancelKey(data: string): boolean {
@@ -107,15 +129,16 @@ export class PromptOverlay implements OverlayComponent {
     this.input.handleInput(data);
   }
   render(width: number): string[] {
+    if (width <= 0) return [];
     const th = this.theme;
     const frame = new OverlayFrame(width, th);
-    const lines = [frame.top(), frame.row(th.fg('accent', th.bold(this.title)))];
+    const lines = [frame.top(), frame.rowTruncated(th.fg('accent', th.bold(this.title)))];
 
     if (this.subtitle) lines.push(frame.rowTruncated(th.fg('dim', this.subtitle)));
     lines.push(frame.separator());
-    const typed = this.input.render(frame.innerWidth)[0] ?? '';
-    lines.push(frame.row(typed));
-    lines.push(frame.separator(), frame.row(th.fg('dim', 'Enter confirm · Esc back')), frame.bottom());
+    const typed = frame.innerWidth > 0 ? (this.input.render(frame.innerWidth)[0] ?? '') : '';
+    lines.push(frame.rowTruncated(typed));
+    lines.push(frame.separator(), frame.rowTruncated(th.fg('dim', 'Enter confirm · Esc back')), frame.bottom());
 
     return lines;
   }

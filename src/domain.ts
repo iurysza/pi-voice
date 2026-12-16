@@ -195,6 +195,12 @@ export function boundText(text: string, limit = MAX_TRANSCRIPT_BYTES): string {
 
   while (end > 0 && Buffer.byteLength(text.slice(0, end), 'utf8') > limit) end -= 1;
 
+  if (end > 0) {
+    const last = text.charCodeAt(end - 1);
+
+    if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  }
+
   return text.slice(0, end);
 }
 
@@ -339,6 +345,10 @@ export function noteVoiceInput(state: VoiceState, input: string, source?: string
   };
 }
 
+function normalizeTranscriptText(text: string): string {
+  return text.replace(/\r\n?/g, '\n');
+}
+
 export function applyTranscriptDelta(state: VoiceState, role: string, delta: string): VoiceState {
   if (state.phase === 'inactive') return state;
 
@@ -348,13 +358,15 @@ export function applyTranscriptDelta(state: VoiceState, role: string, delta: str
 
   const transcript = state.transcriptRole === role ? state.transcript : '';
 
-  return { ...state, interleaved, transcriptRole: role, transcript: boundText(`${transcript}${delta}`) };
+  return { ...state, interleaved, transcriptRole: role, transcript: boundText(`${transcript}${normalizeTranscriptText(delta)}`) };
 }
 
 export function completeTranscript(state: VoiceState, role: string, text: string): VoiceState {
+  if (state.phase === 'inactive') return state;
   const next = applyTranscriptDelta(state, role, '');
+  const normalized = normalizeTranscriptText(text);
 
-  return { ...next, transcript: boundText(text || next.transcript), transcriptRole: role };
+  return { ...next, transcript: boundText(normalized || next.transcript), transcriptRole: role };
 }
 
 export function queueSpeech(state: VoiceState, text: string): VoiceState {

@@ -229,3 +229,20 @@ test('live session field changes confirm before save and can keep editing', asyn
   assert.equal((await Effect.runPromise(loadSettings(file))).settings.voice, 'cedar');
   assert.equal(saved.notices.at(-1), 'Voice preferences saved. Restarting.');
 });
+
+test('model picker offers Gemini Live Duplex 1, Gemini Live 1, Gemini 4 Live, and Provider default', async t => {
+  const file = scratch(t);
+  fs.writeFileSync(file, JSON.stringify({ provider: 'gemini' }));
+  // [k] Model -> [b] Gemini Live 1 -> [a] Save
+  const pickLive1 = uiWithKeys(['k', 'b', 'a']);
+  const first = await showVoiceSettings(pickLive1, file);
+  assert.deepEqual(first, { saved: true, restart: false });
+  assert.equal((await Effect.runPromise(loadSettings(file))).settings.model, 'gemini-live-1');
+  assert.ok(pickLive1.overlayFrames.some(frame => frame.join('\n').includes('Gemini Live Duplex 1') && frame.join('\n').includes('Gemini Live 1')));
+
+  // Changing model while live prompts for restart; [k] Model -> [d] Provider default -> [a] Save -> [r] Restart
+  const resetDefault = uiWithKeys(['k', 'd', 'a', 'r']);
+  const second = await showVoiceSettings(resetDefault, file, { sessionLive: true });
+  assert.deepEqual(second, { saved: true, restart: true });
+  assert.equal((await Effect.runPromise(loadSettings(file))).settings.model, '');
+});

@@ -701,7 +701,7 @@ test('OpenAI Realtime startup seeds the last 3 Pi session turns in session.updat
   await pi.commands.get('voice')?.handler('stop', pi.ctx);
 });
 
-test('Gemini Live startup seeds the last 3 Pi session turns in setup.systemInstruction and refreshes on reconnect', async t => {
+test('Gemini Live startup seeds the last 3 Pi session turns in interaction.create / setup and refreshes on reconnect', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-gemini-carryover-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const settingsPath = path.join(root, 'settings.json');
@@ -734,20 +734,28 @@ test('Gemini Live startup seeds the last 3 Pi session turns in setup.systemInstr
     },
   });
 
+  // Default Gemini model is gemini-live-duplex-1 (Live Interactions API).
   await pi.commands.get('voice')?.handler('start gemini', pi.ctx);
   assert.equal(sockets.length, 1);
   sockets[0]?.fire('open');
   assert.equal(sockets[0]?.sent.length, 1);
-  const firstSetup = JSON.parse(sockets[0]?.sent[0] ?? '{}') as { setup?: { systemInstruction?: { parts?: Array<{ text?: string }> } } };
-  const firstPrompt = firstSetup.setup?.systemInstruction?.parts?.[0]?.text ?? '';
+  const firstCreate = JSON.parse(sockets[0]?.sent[0] ?? '{}') as { event_type?: string; model?: string; system_instruction?: string };
+  assert.equal(firstCreate.event_type, 'interaction.create');
+  assert.equal(firstCreate.model, 'gemini-live-duplex-1');
+  const firstPrompt = firstCreate.system_instruction ?? '';
   assert.match(firstPrompt, /User: Turn 1: codename Saffron/);
   assert.match(firstPrompt, /Assistant: Reply 3: timeout set to 45s/);
-  sockets[0]?.fire('message', JSON.stringify({ setupComplete: {} }));
+  sockets[0]?.fire('message', JSON.stringify({ event_type: 'interaction.created', interaction_id: 'i1' }));
   assert.equal(sockets[0]?.sent.length, 1);
 
   await pi.commands.get('voice')?.handler('stop', pi.ctx);
 
-  // Add a 4th turn before starting a fresh voice session; turn 1 must rotate out and turn 4 must appear.
+  // Switch to gemini-live-1 (BidiGenerateContent) and add a 4th turn; turn 1 must rotate out and turn 4 must appear.
+  await pi.commands.get('voice')?.handler('model gemini-live-1', pi.ctx);
+  assert.match(pi.ui.notices.at(-1)?.message ?? '', /Voice model set to gemini-live-1/);
+  await pi.commands.get('voice')?.handler('model', pi.ctx);
+  assert.match(pi.ui.notices.at(-1)?.message ?? '', /gemini-live-1/);
+
   branch.push(
     { type: 'message', message: { role: 'user', content: 'Turn 4: switch to Canary' } },
     { type: 'message', message: { role: 'assistant', content: [{ type: 'text', text: 'Reply 4: Canary active' }] } },
@@ -757,7 +765,8 @@ test('Gemini Live startup seeds the last 3 Pi session turns in setup.systemInstr
   assert.equal(sockets.length, 2);
   sockets[1]?.fire('open');
   assert.equal(sockets[1]?.sent.length, 1);
-  const secondSetup = JSON.parse(sockets[1]?.sent[0] ?? '{}') as { setup?: { systemInstruction?: { parts?: Array<{ text?: string }> } } };
+  const secondSetup = JSON.parse(sockets[1]?.sent[0] ?? '{}') as { setup?: { model?: string; systemInstruction?: { parts?: Array<{ text?: string }> } } };
+  assert.equal(secondSetup.setup?.model, 'models/gemini-live-1');
   const secondPrompt = secondSetup.setup?.systemInstruction?.parts?.[0]?.text ?? '';
   assert.doesNotMatch(secondPrompt, /codename Saffron/);
   assert.match(secondPrompt, /User: Turn 2: deploy target staging/);
@@ -765,6 +774,12 @@ test('Gemini Live startup seeds the last 3 Pi session turns in setup.systemInstr
   assert.match(secondPrompt, /Assistant: Reply 4: Canary active/);
 
   await pi.commands.get('voice')?.handler('stop', pi.ctx);
+
+  // `/voice model default` resets back to the provider default (gemini-live-duplex-1).
+  await pi.commands.get('voice')?.handler('model default', pi.ctx);
+  assert.match(pi.ui.notices.at(-1)?.message ?? '', /Voice model set to provider default/);
+  await pi.commands.get('voice')?.handler('model', pi.ctx);
+  assert.match(pi.ui.notices.at(-1)?.message ?? '', /gemini-live-duplex-1/);
 });
 
 test('voice startup leaves instructions untouched when the Pi session has no turns', async () => {

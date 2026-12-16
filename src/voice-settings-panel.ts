@@ -31,7 +31,7 @@ type SettingsUi = OverlayUi & {
   notify(message: string, level?: 'info' | 'warning' | 'error'): void;
 };
 
-type PanelAction = 'info' | 'provider' | 'voice' | 'style' | 'instructions' | 'prompt' | 'threshold' | 'silence' | 'interrupt' | 'echo' | 'padding' | 'backend' | 'statusLine' | 'strip' | 'audioHost' | 'shortcut' | 'save';
+type PanelAction = 'info' | 'provider' | 'model' | 'voice' | 'style' | 'instructions' | 'prompt' | 'threshold' | 'silence' | 'interrupt' | 'echo' | 'padding' | 'backend' | 'statusLine' | 'strip' | 'audioHost' | 'shortcut' | 'save';
 
 export type VoiceSettingsResult = {
   readonly saved: boolean;
@@ -122,6 +122,7 @@ async function pickNumber(
 
 type Draft = {
   provider: ProviderSetting;
+  model: string;
   voice: string;
   liveInstructions: string;
   voiceInstructions: string;
@@ -140,6 +141,7 @@ type Draft = {
 function draftFrom(settings: VoiceSettings): Draft {
   return {
     provider: settings.provider,
+    model: settings.model,
     voice: settings.voice,
     liveInstructions: storedLiveInstructions(settings.liveInstructions),
     voiceInstructions: settings.voiceInstructions,
@@ -162,7 +164,11 @@ function providerLabel(choice: ProviderSetting): string {
 
 // Minimal settings view so the panel shows what a session would actually use.
 function draftSettings(draft: Draft): Pick<VoiceSettings, 'provider' | 'model' | 'voice' | 'wsUrl'> {
-  return { provider: draft.provider, model: '', voice: draft.voice, wsUrl: '' };
+  return { provider: draft.provider, model: draft.model, voice: draft.voice, wsUrl: '' };
+}
+
+function effectiveModel(draft: Draft): string {
+  return resolveSession(draftSettings(draft)).model;
 }
 
 function effectiveVoice(draft: Draft): string {
@@ -171,6 +177,7 @@ function effectiveVoice(draft: Draft): string {
 
 function sessionFieldsChanged(draft: Draft, original: Draft): boolean {
   return draft.provider !== original.provider
+    || draft.model !== original.model
     || draft.voice !== original.voice
     || draft.liveInstructions !== original.liveInstructions
     || draft.voiceInstructions !== original.voiceInstructions
@@ -215,6 +222,7 @@ export async function showVoiceSettings(
   for (;;) {
     const action = await menu<PanelAction>(ui, 'Voice settings', [
       { key: 'g', label: 'Provider', description: providerLabel(draft.provider), value: 'provider' },
+      { key: 'k', label: 'Model', description: effectiveModel(draft), value: 'model' },
       { key: 'v', label: 'Voice', description: titleCase(effectiveVoice(draft)), value: 'voice' },
       { key: 's', label: 'Speaking style', description: styleLabel(draft.voiceInstructions), value: 'style' },
       { key: 'i', label: 'Custom instructions', description: draft.voiceInstructions ? 'Edit…' : '', value: 'instructions' },
@@ -283,6 +291,36 @@ export async function showVoiceSettings(
       })), { subtitle: 'API keys come from the environment only' });
 
       if (picked) draft.provider = picked;
+      continue;
+    }
+
+    if (action === 'model') {
+      const provider = resolveSession(draftSettings(draft)).provider;
+      const profile = PROVIDER_PROFILES[provider];
+      const current = effectiveModel(draft);
+      const isDefault = !draft.model;
+
+      const picked = await menu<string>(ui, `Voice › ${profile.label} model`, [
+        ...profile.models.map((preset, index) => ({
+          key: String.fromCharCode(97 + index),
+          label: preset.label,
+          description: preset.id === current ? `current · ${preset.description}` : preset.description,
+          value: preset.id,
+        })),
+        { key: 'd', label: 'Provider default', description: isDefault ? `current · ${profile.defaultModel}` : profile.defaultModel, value: '' },
+        { key: 'u', label: 'Custom', description: draft.model || profile.defaultModel, value: '__custom__' },
+      ], { subtitle: 'Select a live model or enter a custom model id' });
+
+      if (picked === undefined) continue;
+
+      if (picked === '__custom__') {
+        const edited = await prompt(ui, `Voice › Custom ${profile.label} model`, draft.model || current, 'Leave empty to use the provider default.');
+
+        if (edited !== undefined) draft.model = edited.trim().replace(/^models\//, '');
+      } else {
+        draft.model = picked;
+      }
+
       continue;
     }
 

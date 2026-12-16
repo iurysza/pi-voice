@@ -35,7 +35,7 @@ Install a tagged release as a Pi Git package:
 pi install git:github.com/iurysza/pi-voice@v0.1.0
 ```
 
-Pi Voice works with OpenAI Realtime (`gpt-realtime-2.1`) or Google Gemini Live (`gemini-4-live`). Set the key for the provider you want, only in the shell that starts Pi:
+Pi Voice works with OpenAI Realtime (`gpt-realtime-2.1`) or Google Gemini Live (`gemini-live-duplex-1` default, plus `gemini-live-1` and `gemini-4-live`). Set the key for the provider you want, only in the shell that starts Pi:
 
 ```sh
 export OPENAI_API_KEY=...   # OpenAI Realtime
@@ -79,6 +79,7 @@ Pi Voice only speaks user-facing results. Private reasoning, tool output, failed
 | `/voice start` | Start listening and speaking. |
 | `/voice start openai` or `/voice start gemini` | Start with that provider for this Pi session. |
 | `/voice provider auto\|openai\|gemini` | Save the default provider. With no argument, show what the next session uses. |
+| `/voice model <id\|default>` | Save the live model (`gemini-live-duplex-1`, `gemini-live-1`, `gemini-4-live`, `gpt-realtime-2.1`, etc.). With no argument, show what the next session uses. |
 | `/voice stop` | Stop Voice. Leftover spoken text is submitted as a final coding request. |
 | `/voice mute` | Release the microphone without ending the session. |
 | `/voice settings` | Change voice, speaking style, base prompt, VAD, interruption, playback, and display settings. |
@@ -107,7 +108,7 @@ Use `/voice settings` to change options in Pi. You can also create `~/.config/pi
 
 `liveInstructions` replaces the live model's base prompt. `voiceInstructions` adds speaking-style guidance. Higher `vadThreshold` values require louder speech. `vadSilenceDurationMs` controls how long a pause ends your turn. `interruptResponse` lets you cut off a response by speaking. `playbackPaddingMs` adds silence around a reply to reduce clipped audio.
 
-`provider` is `auto`, `openai` or `gemini`. Leave `model` and `voice` empty to use each provider's default (`gpt-realtime-2.1` with `marin`, `gemini-4-live` with `Aoede`). `gpt-realtime-2.1-mini` and other model ids also work. A voice or model from the other provider maps to the closest preset and Pi Voice tells you.
+`provider` is `auto`, `openai` or `gemini`. Leave `model` and `voice` empty to use each provider's default (`gpt-realtime-2.1` with `marin`, `gemini-live-duplex-1` with `Aoede`). `gemini-live-1`, `gemini-4-live`, `gpt-realtime-2.1-mini` and other model ids also work (`gemini-live-duplex-1` connects over Google's Live Interactions API; `gemini-live-1` and `gemini-4-live` connect over `BidiGenerateContent`). A voice or model from the other provider maps to the closest preset and Pi Voice tells you.
 
 Pi Voice reads keys only from `OPENAI_API_KEY`, `GEMINI_API_KEY` or `GOOGLE_API_KEY`. It refuses to save credentials in the settings file. The Gemini key goes in a request header, never in the URL.
 

@@ -9,8 +9,8 @@ import { voiceInstructions } from '../src/prompt.ts';
 import { sessionCarryover, withCarryover } from '../src/context-carryover.ts';
 import { showVoiceMenu } from '../src/voice-menu.ts';
 import { showVoiceSettings } from '../src/voice-settings-panel.ts';
-import { loadSettings, readMuteShortcutSync, resolveSession, saveVoiceProvider, type VoiceSettings } from '../src/settings.ts';
-import { PROVIDER_PROFILES, isProvider, providerKey, type Provider } from '../src/providers.ts';
+import { loadSettings, readMuteShortcutSync, resolveSession, saveVoiceModel, saveVoiceProvider, type VoiceSettings } from '../src/settings.ts';
+import { GEMINI_MODELS, OPENAI_MODELS, PROVIDER_PROFILES, isProvider, providerKey, type Provider } from '../src/providers.ts';
 import { acquireGeminiTransport } from '../src/gemini-transport.ts';
 import { stripModelFor } from '../src/strip-model.ts';
 import { stripWidget, type VoiceStripModel } from '../src/voice-strip.ts';
@@ -357,10 +357,12 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
     }
   }
 
+  const modelCompletions = ['model', 'model default', ...GEMINI_MODELS.map(preset => `model ${preset.id}`), ...OPENAI_MODELS.map(preset => `model ${preset.id}`)];
+
   pi.registerCommand('voice', {
-    description: 'Live voice: start [openai|gemini], stop, mute, provider <auto|openai|gemini>, or settings',
+    description: 'Live voice: start [openai|gemini], stop, mute, provider <auto|openai|gemini>, model <id|default>, or settings',
     getArgumentCompletions: prefix => {
-      const items = ['start', 'start openai', 'start gemini', 'stop', 'mute', 'provider', 'provider auto', 'provider openai', 'provider gemini', 'settings'].flatMap(value => value.startsWith(prefix) ? [{ value, label: value }] : []);
+      const items = ['start', 'start openai', 'start gemini', 'stop', 'mute', 'provider', 'provider auto', 'provider openai', 'provider gemini', ...modelCompletions, 'settings'].flatMap(value => value.startsWith(prefix) ? [{ value, label: value }] : []);
 
       return items.length > 0 ? items : null;
     },
@@ -429,6 +431,29 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
         lastProvider = undefined;
         const live = Boolean(loop && (loop.state.phase === 'active' || loop.state.phase === 'starting'));
         ctx.ui.notify(`Voice provider set to ${arg}.${live ? ' Restart voice to switch.' : ''}`, 'info');
+
+        return;
+      }
+
+      if (verb === 'model') {
+        if (!arg) {
+          const loaded = dependencies.settings ?? (await Effect.runPromise(loadSettings(dependencies.settingsPath))).settings;
+          const active = resolveSession(loaded, lastProvider);
+          const configured = loaded.model || 'default';
+
+          return ctx.ui.notify(`Voice model: ${configured} (next session uses ${PROVIDER_PROFILES[active.provider].label}, ${active.model}, voice ${active.voice})`, 'info');
+        }
+
+        const nextModel = arg === 'default' || arg === 'auto' ? '' : arg.replace(/^models\//, '');
+
+        try {
+          await Effect.runPromise(saveVoiceModel(nextModel, dependencies.settingsPath));
+        } catch (error) {
+          return ctx.ui.notify(errorMessage(isError(error) ? error : new Error('Could not save the voice model')), 'error');
+        }
+
+        const live = Boolean(loop && (loop.state.phase === 'active' || loop.state.phase === 'starting'));
+        ctx.ui.notify(`Voice model set to ${nextModel || 'provider default'}.${live ? ' Restart voice to switch.' : ''}`, 'info');
 
         return;
       }

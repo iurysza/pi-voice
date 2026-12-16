@@ -7,7 +7,7 @@ import { Effect, Option, Result, Schema } from 'effect';
 import { VoiceError, atomic, decodeJson, requireValue, type Json } from './domain.ts';
 import { SAMPLE_RATE, commandSampleRate } from './media.ts';
 import { storedLiveInstructions } from './prompt.ts';
-import { PROVIDERS, PROVIDER_PROFILES, defaultProvider, knownVoice, modelFor, voiceFor, type Provider } from './providers.ts';
+import { PROVIDERS, PROVIDER_PROFILES, defaultProvider, knownVoice, modelFor, providerWsUrl, voiceFor, type Provider } from './providers.ts';
 
 export const DEFAULT_SETTINGS_PATH = join(homedir(), '.config/pi-voice/settings.json');
 
@@ -200,7 +200,7 @@ export function resolveSession(settings: Pick<VoiceSettings, 'provider' | 'model
   const voice = settings.voice ? voiceFor(provider, settings.voice) : { voice: profile.defaultVoice, mapped: 'same' as const };
 
   if (voice.mapped !== 'same') notes.push(`Voice ${settings.voice} is not a ${profile.label} voice. Using ${voice.voice}.`);
-  let wsUrl = profile.wsUrl;
+  let wsUrl = providerWsUrl(provider, model.model);
 
   if (settings.wsUrl) {
     const host = new URL(settings.wsUrl).hostname;
@@ -337,6 +337,7 @@ const KnownVoice = Schema.String.check(Schema.makeFilter((voice: string) => !voi
 
 const VoicePreferences = Schema.Struct({
   provider: ProviderSetting,
+  model: Schema.optionalKey(Schema.String),
   voice: KnownVoice,
   liveInstructions: Schema.String,
   voiceInstructions: Schema.String,
@@ -391,11 +392,14 @@ const writeSettingsPatch = Effect.fn('writeSettingsPatch')(function*(patch: Reco
 });
 
 export const saveVoicePreferences = Effect.fn('saveVoicePreferences')(function*(preferences: VoicePreferences, path = DEFAULT_SETTINGS_PATH) {
-  const checked = yield* atomic(() => decodeJson(VoicePreferences, {
+  const payload = {
     ...preferences,
     liveInstructions: storedLiveInstructions(preferences.liveInstructions),
     voiceInstructions: preferences.voiceInstructions.trim(),
-  }, 'Invalid voice preferences'));
+  };
+
+  if (preferences.model !== undefined) payload.model = preferences.model.trim();
+  const checked = yield* atomic(() => decodeJson(VoicePreferences, payload, 'Invalid voice preferences'));
 
   yield* writeSettingsPatch(checked, path);
 });
@@ -405,4 +409,11 @@ export const saveVoiceProvider = Effect.fn('saveVoiceProvider')(function*(provid
   const checked = yield* atomic(() => decodeJson(ProviderSetting, provider, 'Invalid voice provider'));
 
   yield* writeSettingsPatch({ provider: checked }, path);
+});
+
+/** `/voice model <id|default>`: persist only the model (`''` means provider default). */
+export const saveVoiceModel = Effect.fn('saveVoiceModel')(function*(model: string, path = DEFAULT_SETTINGS_PATH) {
+  const checked = yield* atomic(() => decodeJson(Schema.String, model.trim().replace(/^models\//, ''), 'Invalid voice model'));
+
+  yield* writeSettingsPatch({ model: checked }, path);
 });

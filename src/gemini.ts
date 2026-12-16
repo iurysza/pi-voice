@@ -1,11 +1,23 @@
 import { Buffer } from 'node:buffer';
 import { Option, Predicate, Schema } from 'effect';
 import { DELEGATE_TOOL, DELEGATE_TOOL_NAME, type Inbound, type TurnDetectionSettings } from './protocol.ts';
+import { isGeminiDuplexModel } from './providers.ts';
 import { DEFAULT_SETTINGS } from './settings.ts';
 
 export const GEMINI_INPUT_RATE = 16_000;
 
 export const GEMINI_OUTPUT_RATE = 24_000;
+
+/** 100 ms of 16 kHz, 16-bit mono PCM silence for Live Interactions keepalive. */
+export const GEMINI_INTERACTIONS_SILENCE_BYTES = 3_200;
+
+export const GEMINI_INTERACTIONS_KEEPALIVE_MS = 100;
+
+/** Peak int16 amplitude below which a Duplex 1 40 ms output chunk is digital silence (~ -66 dBFS). */
+export const DUPLEX_SILENCE_PEAK = 16;
+
+/** Hang tail (6 × 40 ms = 240 ms) so short inter-word pauses stay continuous before emitting audio_done. */
+export const DUPLEX_SILENCE_HANG_CHUNKS = 6;
 
 type Json = null | boolean | number | string | readonly Json[] | { readonly [key: string]: Json };
 
@@ -300,4 +312,304 @@ export function geminiCloseMessage(code: number | undefined, reason: string | un
   if (code !== undefined && code !== 1000) return `Gemini closed the voice session (${code}).`;
 
   return undefined;
+}
+
+/** Live Interactions API expects a bare model ID (without the `models/` prefix). */
+export function geminiInteractionsModelId(model: string): string {
+  return model.trim().replace(/^models\//, '');
+}
+
+/**
+ * First frame of a Gemini Live Interactions WebSocket session (`/v1beta/interactions/live`).
+ * Required by `gemini-live-duplex-1`; also works with `gemini-live-1`.
+ */
+export function geminiInteractionsCreate(input: { readonly model: string; readonly voice: string; readonly instructions: string; readonly turnDetection?: TurnDetectionSettings }): Json {
+  const model = geminiInteractionsModelId(input.model);
+  const duplex = isGeminiDuplexModel(model);
+  const detection = input.turnDetection ?? DEFAULT_SETTINGS;
+  const audioConfig: Record<string, Json> = { input_stream: `audio/pcm;rate=${GEMINI_INPUT_RATE}` };
+
+  // Duplex 1 handles turn-taking natively and rejects manual/custom VAD knobs.
+  if (!duplex) {
+    audioConfig.vad_mode = 'auto';
+    audioConfig.start_of_speech_sensitivity = detection.vadThreshold >= 0.5 ? 'low' : 'high';
+    audioConfig.end_of_speech_sensitivity = 'high';
+    audioConfig.prefix_padding_ms = 300;
+    audioConfig.silence_duration_ms = detection.vadSilenceDurationMs;
+    audioConfig.activity_handling = detection.interruptResponse ? 'start_of_activity_interrupts' : 'no_interruption';
+  }
+
+  return {
+    event_type: 'interaction.create',
+    model,
+    store: false,
+    system_instruction: input.instructions,
+    tools: [{
+      type: 'function',
+      name: DELEGATE_TOOL_NAME,
+      description: DELEGATE_TOOL.description,
+      parameters: DELEGATE_TOOL.parameters,
+    }],
+    generation_config: {
+      // Duplex 1 rejects "minimal" thinking_level; "low" gives fastest async tool turnaround.
+      thinking_level: duplex ? 'low' : 'minimal',
+      speech_config: [{ voice: input.voice }],
+      audio_config: audioConfig,
+    },
+  };
+}
+
+export function geminiInteractionsAudio(pcm16k: Uint8Array): Json {
+  return { event_type: 'input.audio.append', data: Buffer.from(pcm16k).toString('base64') };
+}
+
+export function geminiInteractionsText(text: string): Json {
+  return { event_type: 'input', content: [{ type: 'text', text }] };
+}
+
+export function geminiInteractionsToolResponse(input: { readonly callId: string; readonly output?: string }): Json {
+  const result = input.output
+    ? { status: 'ok', retryable: false, result: `[BACKEND] ${input.output}` }
+    : { status: 'ok', retryable: false, message: 'Background agent finished. Nothing new to say.' };
+
+  return {
+    event_type: 'function_result',
+    call_id: input.callId,
+    name: DELEGATE_TOOL_NAME,
+    is_error: false,
+    result,
+  };
+}
+
+export function geminiInteractionsComplete(): Json {
+  return { event_type: 'interaction.complete' };
+}
+
+export function isGeminiInteractionsAudio(payload: string): boolean {
+  return payload.startsWith('{"event_type":"input.audio.append"');
+}
+
+const InteractionsError = Schema.Struct({
+  code: Schema.optionalKey(Schema.String),
+  message: Schema.optionalKey(Schema.String),
+});
+
+const InteractionsServerMessage = Schema.Struct({
+  event_type: Schema.String,
+  interaction_id: Schema.optionalKey(Schema.String),
+  mime_type: Schema.optionalKey(Schema.String),
+  data: Schema.optionalKey(Schema.String),
+  transcript_id: Schema.optionalKey(Schema.String),
+  source: Schema.optionalKey(Schema.String),
+  transcription_type: Schema.optionalKey(Schema.String),
+  text: Schema.optionalKey(Schema.String),
+  call_id: Schema.optionalKey(Schema.String),
+  name: Schema.optionalKey(Schema.String),
+  arguments: Schema.optionalKey(Schema.Unknown),
+  error: Schema.optionalKey(Schema.Unknown),
+});
+
+function interactionsMessageFrom(payload: unknown): Option.Option<typeof InteractionsServerMessage.Type> {
+  if (Predicate.isString(payload) || Buffer.isBuffer(payload) || Predicate.isUint8Array(payload)) {
+    try { return Schema.decodeUnknownOption(InteractionsServerMessage)(JSON.parse(Buffer.from(payload).toString('utf8'))); }
+    catch { return Option.none(); }
+  }
+
+  return Schema.decodeUnknownOption(InteractionsServerMessage)(payload);
+}
+
+function pcm16Peak(bytes: Uint8Array): number {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let peak = 0;
+
+  for (let offset = 0; offset + 1 < bytes.byteLength; offset += 2) {
+    const sample = Math.abs(view.getInt16(offset, true));
+
+    if (sample > peak) peak = sample;
+  }
+
+  return peak;
+}
+
+function interactionsErrorMessage(raw: unknown): string {
+  if (Predicate.isString(raw) && raw.trim()) {
+    return /api key|permission|unauthori[sz]ed|forbidden/i.test(raw)
+      ? `Gemini rejected GEMINI_API_KEY: ${raw.trim()}. Check the key and that it has Live API access.`
+      : `Gemini Live error: ${raw.trim()}`;
+  }
+
+  const parsed = Schema.decodeUnknownOption(InteractionsError)(raw);
+
+  if (Option.isSome(parsed)) {
+    const code = parsed.value.code?.trim() ?? '';
+    const detail = parsed.value.message?.trim() ?? '';
+    const combined = [code, detail].filter(Boolean).join(': ');
+
+    if (/api key|permission|unauthori[sz]ed|forbidden|unauthenticated/i.test(combined)) {
+      return `Gemini rejected GEMINI_API_KEY${combined ? `: ${combined}` : ''}. Check the key and that it has Live API access.`;
+    }
+
+    if (combined) return `Gemini Live error: ${combined}`;
+  }
+
+  return 'Gemini Live reported an error.';
+}
+
+/**
+ * Decodes Gemini Live Interactions API events into Pi Voice `Inbound` events.
+ * Tracks concurrent overlapping transcripts by `transcript_id`, and gates continuous
+ * digital-silence output frames on Duplex 1 so `assistantSpeaking` reflects real speech.
+ */
+export class GeminiInteractionsDecoder {
+  private sampleRate = GEMINI_OUTPUT_RATE;
+  private readonly transcripts = new Map<string, { readonly source: 'user' | 'model'; text: string }>();
+  private speakingAudio = false;
+  private silenceHang = 0;
+  private readonly gateSilence: boolean;
+
+  constructor(options?: { readonly gateSilence?: boolean }) {
+    this.gateSilence = options?.gateSilence ?? false;
+  }
+
+  decode(payload: unknown): Inbound[] {
+    const parsed = interactionsMessageFrom(payload);
+
+    if (Option.isNone(parsed)) return [];
+    const message = parsed.value;
+    const events: Inbound[] = [];
+
+    switch (message.event_type) {
+      case 'interaction.created':
+        events.push({ type: 'session_ready', sessionId: message.interaction_id ?? '' });
+
+        return events;
+      case 'interaction.connected':
+        events.push({ type: 'session_ready', sessionId: '' });
+
+        return events;
+      case 'output.audio.start':
+        this.sampleRate = rateOf(message.mime_type);
+
+        return events;
+      case 'output.audio.append': {
+        const data = message.data;
+
+        if (!data) return events;
+
+        if (!this.gateSilence) {
+          events.push({ type: 'audio_out', audio: data, sampleRate: this.sampleRate });
+
+          return events;
+        }
+
+        const peak = pcm16Peak(Buffer.from(data, 'base64'));
+
+        if (peak > DUPLEX_SILENCE_PEAK) {
+          this.speakingAudio = true;
+          this.silenceHang = DUPLEX_SILENCE_HANG_CHUNKS;
+          events.push({ type: 'audio_out', audio: data, sampleRate: this.sampleRate });
+
+          return events;
+        }
+
+        if (this.speakingAudio) {
+          if (this.silenceHang > 0) {
+            this.silenceHang -= 1;
+            events.push({ type: 'audio_out', audio: data, sampleRate: this.sampleRate });
+
+            if (this.silenceHang === 0) {
+              this.speakingAudio = false;
+              events.push({ type: 'audio_done' });
+            }
+          } else {
+            this.speakingAudio = false;
+            events.push({ type: 'audio_done' });
+          }
+        }
+
+        return events;
+      }
+
+      case 'output.audio.stop':
+        if (this.speakingAudio || !this.gateSilence) {
+          this.speakingAudio = false;
+          this.silenceHang = 0;
+          events.push({ type: 'audio_done' });
+        }
+
+        return events;
+      case 'output.interrupted':
+        for (const [id, entry] of this.transcripts) {
+          if (entry.source === 'model') this.transcripts.delete(id);
+        }
+
+        this.speakingAudio = false;
+        this.silenceHang = 0;
+        events.push({ type: 'interrupted' });
+
+        return events;
+      case 'output.transcript.start':
+        if (message.transcript_id) {
+          const source = message.source === 'user' ? 'user' : 'model';
+          this.transcripts.set(message.transcript_id, { source, text: '' });
+        }
+
+        return events;
+      case 'output.transcript.delta': {
+        if (!message.transcript_id || !message.text || message.transcription_type === 'interim') return events;
+        const entry = this.transcripts.get(message.transcript_id);
+
+        if (!entry) return events;
+        const delta = sanitizeTranscriptChunk(message.text);
+
+        if (!delta) return events;
+        entry.text += delta;
+        events.push(entry.source === 'user'
+          ? { type: 'input_transcript_delta', delta }
+          : { type: 'output_transcript_delta', delta });
+
+        return events;
+      }
+
+      case 'output.transcript.stop': {
+        if (!message.transcript_id) return events;
+        const entry = this.transcripts.get(message.transcript_id);
+        this.transcripts.delete(message.transcript_id);
+        const text = entry?.text.trim() ?? '';
+
+        if (entry && text) {
+          events.push(entry.source === 'user'
+            ? { type: 'input_transcript_done', text }
+            : { type: 'output_transcript_done', text });
+        }
+
+        return events;
+      }
+
+      case 'function_call': {
+        if (message.name !== DELEGATE_TOOL_NAME) return events;
+        const args = Schema.decodeUnknownOption(DelegateArgs)(message.arguments);
+        const request = Option.isSome(args) ? args.value.request?.trim() ?? '' : '';
+
+        if (!request) return events;
+        const summary = Option.isSome(args) ? args.value.summary?.trim() : undefined;
+        events.push(summary
+          ? { type: 'handoff', callId: message.call_id ?? '', request, summary }
+          : { type: 'handoff', callId: message.call_id ?? '', request });
+
+        return events;
+      }
+
+      case 'interaction.requires_reconnection':
+        events.push({ type: 'error', message: 'Gemini Live session will reconnect soon.', fatal: false });
+
+        return events;
+      case 'error':
+        events.push({ type: 'error', message: interactionsErrorMessage(message.error), fatal: true });
+
+        return events;
+      default:
+        return events;
+    }
+  }
 }

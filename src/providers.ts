@@ -6,13 +6,36 @@ export type Provider = typeof PROVIDERS[number];
 
 export const ProviderChoice = Schema.Literals(PROVIDERS);
 
+export const GEMINI_BIDI_WS_URL = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
+
+export const GEMINI_INTERACTIONS_WS_URL = 'wss://generativelanguage.googleapis.com/v1beta/interactions/live';
+
+export type GeminiProtocol = 'bidi' | 'interactions';
+
+export type ModelPreset = {
+  readonly id: string;
+  readonly label: string;
+  readonly description: string;
+};
+
+export const OPENAI_MODELS: readonly ModelPreset[] = [
+  { id: 'gpt-realtime-2.1', label: 'GPT Realtime 2.1', description: 'default OpenAI realtime model' },
+  { id: 'gpt-realtime-2.1-mini', label: 'GPT Realtime 2.1 Mini', description: 'lower-cost OpenAI realtime model' },
+];
+
+export const GEMINI_MODELS: readonly ModelPreset[] = [
+  { id: 'gemini-live-duplex-1', label: 'Gemini Live Duplex 1', description: 'full-duplex live voice (default, Interactions API)' },
+  { id: 'gemini-live-1', label: 'Gemini Live 1', description: 'turn-based live voice (70+ languages, Bidi API)' },
+  { id: 'gemini-4-live', label: 'Gemini 4 Live', description: 'previous-gen turn-based live voice (Bidi API)' },
+];
+
 export const OPENAI_VOICES = ['alloy', 'ash', 'ballad', 'coral', 'echo', 'sage', 'shimmer', 'verse', 'marin', 'cedar'] as const;
 
-// Six presets for the picker. Settings files may name any of Gemini's prebuilt voices.
-export const GEMINI_VOICES = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Aoede', 'Zephyr'] as const;
+// Presets for the picker. Settings files may name any of Gemini's prebuilt voices.
+export const GEMINI_VOICES = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Aoede', 'Zephyr', 'Fola'] as const;
 
 export const GEMINI_ALL_VOICES = [
-  'Zephyr', 'Puck', 'Charon', 'Kore', 'Fenrir', 'Leda', 'Orus', 'Aoede', 'Callirrhoe', 'Autonoe', 'Enceladus', 'Iapetus', 'Umbriel', 'Algieba', 'Despina',
+  'Zephyr', 'Puck', 'Charon', 'Kore', 'Fenrir', 'Leda', 'Orus', 'Aoede', 'Fola', 'Callirrhoe', 'Autonoe', 'Enceladus', 'Iapetus', 'Umbriel', 'Algieba', 'Despina',
   'Erinome', 'Algenib', 'Rasalgethi', 'Laomedeia', 'Achernar', 'Alnilam', 'Schedar', 'Gacrux', 'Pulcherrima', 'Achird', 'Zubenelgenubi', 'Vindemiatrix',
   'Sadachbia', 'Sadaltager', 'Sulafat',
 ] as const;
@@ -20,6 +43,7 @@ export const GEMINI_ALL_VOICES = [
 export type ProviderProfile = {
   readonly label: string;
   readonly defaultModel: string;
+  readonly models: readonly ModelPreset[];
   readonly defaultVoice: string;
   readonly voices: readonly string[];
   readonly wsUrl: string;
@@ -33,6 +57,7 @@ export const PROVIDER_PROFILES: Readonly<Record<Provider, ProviderProfile>> = {
   openai: {
     label: 'OpenAI Realtime',
     defaultModel: 'gpt-realtime-2.1',
+    models: OPENAI_MODELS,
     defaultVoice: 'marin',
     voices: OPENAI_VOICES,
     wsUrl: 'wss://api.openai.com/v1/realtime',
@@ -42,15 +67,34 @@ export const PROVIDER_PROFILES: Readonly<Record<Provider, ProviderProfile>> = {
   },
   gemini: {
     label: 'Gemini Live',
-    defaultModel: 'gemini-4-live',
+    defaultModel: 'gemini-live-duplex-1',
+    models: GEMINI_MODELS,
     defaultVoice: 'Aoede',
     voices: GEMINI_VOICES,
-    wsUrl: 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent',
+    wsUrl: GEMINI_INTERACTIONS_WS_URL,
     wsHost: 'generativelanguage.googleapis.com',
     envKey: 'GEMINI_API_KEY',
     inputRate: 16_000,
   },
 };
+
+/** Duplex models require the Live Interactions API; turn-based Gemini models default to BidiGenerateContent. */
+export function geminiProtocol(model: string, wsUrl?: string): GeminiProtocol {
+  if (wsUrl && /\/interactions\/live(?:$|\?)/i.test(wsUrl)) return 'interactions';
+  const normalized = model.trim().replace(/^models\//, '');
+
+  return /^gemini-live-duplex\b/i.test(normalized) ? 'interactions' : 'bidi';
+}
+
+export function isGeminiDuplexModel(model: string): boolean {
+  return /^gemini-live-duplex\b/i.test(model.trim().replace(/^models\//, ''));
+}
+
+export function providerWsUrl(provider: Provider, model: string): string {
+  if (provider === 'openai') return PROVIDER_PROFILES.openai.wsUrl;
+
+  return geminiProtocol(model) === 'interactions' ? GEMINI_INTERACTIONS_WS_URL : GEMINI_BIDI_WS_URL;
+}
 
 export function isProvider(value: unknown): value is Provider {
   return value === 'openai' || value === 'gemini';

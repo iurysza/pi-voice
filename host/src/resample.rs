@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 use std::time::Instant;
 
+use rubato::Adjustable;
 use rubato::Resampler;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 
@@ -28,9 +29,17 @@ pub struct Stream {
 
 impl Stream {
     pub fn new(in_rate: u32, out_rate: u32) -> Result<Self> {
+        Self::new_adjustable(in_rate, out_rate, 1.0)
+    }
+
+    pub fn new_adjustable(
+        in_rate: u32,
+        out_rate: u32,
+        max_relative_ratio: f64,
+    ) -> Result<Self> {
         let resampler = rubato::Async::new_sinc(
             f64::from(out_rate) / f64::from(in_rate),
-            1.0,
+            max_relative_ratio,
             &rubato::SincInterpolationParameters::default(),
             in_rate.div_ceil(100) as usize,
             1,
@@ -46,6 +55,16 @@ impl Stream {
             in_rate,
             out_rate,
         })
+    }
+
+    /// Smoothly adjusts playback speed (`speed > 1.0` plays faster, emitting fewer output samples).
+    pub fn set_speed(&mut self, speed: f64) -> Result<()> {
+        if !speed.is_finite() || speed <= 0.0 {
+            return Err("invalid playback speed");
+        }
+        self.resampler
+            .set_resample_ratio_relative(1.0 / speed, true)
+            .map_err(|_| "failed to adjust playback speed")
     }
 
     pub fn push(&mut self, samples: &[f32]) -> Result<()> {

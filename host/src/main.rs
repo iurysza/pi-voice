@@ -25,11 +25,17 @@ use buffers::DEFAULT_PLAYBACK_MS;
 use playout::Playout;
 use processing::CAPTURE_RATE_16K;
 use processing::CAPTURE_RATE_24K;
+use processing::FRAME_MS_20;
+use processing::FRAME_MS_40;
 use processing::Processor;
 use serde_json::json;
 
 /// Control command: discard all playback not yet rendered.
 const FLUSH: u8 = b'F';
+/// Control command: soft-mute mic (keep CoreAudio + AEC3 warm, emit zero-PCM frames).
+const MUTE: u8 = b'M';
+/// Control command: unmute mic (resume live AEC-processed PCM frames).
+const UNMUTE: u8 = b'U';
 
 fn event(value: serde_json::Value) {
     let mut err = std::io::stderr().lock();
@@ -52,6 +58,7 @@ enum Command {
 struct RunConfig {
     control_fd: Option<i32>,
     capture_rate: u32,
+    frame_ms: u32,
     max_playout_ms: Option<u32>,
 }
 
@@ -66,6 +73,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut config = RunConfig {
         control_fd: None,
         capture_rate: CAPTURE_RATE_24K,
+        frame_ms: FRAME_MS_20,
         max_playout_ms: None,
     };
     let mut index = 0;
@@ -93,6 +101,20 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                         return Err(format!(
                             "invalid --capture-rate {value} (expected 16000 or 24000)"
                         ));
+                    }
+                }
+                index += 2;
+            }
+            "--frame-ms" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "missing value for --frame-ms".to_string())?;
+                match value.parse::<u32>() {
+                    Ok(ms) if ms == FRAME_MS_20 || ms == FRAME_MS_40 => {
+                        config.frame_ms = ms;
+                    }
+                    _ => {
+                        return Err(format!("invalid --frame-ms {value} (expected 20 or 40)"));
                     }
                 }
                 index += 2;
@@ -144,6 +166,7 @@ fn main() -> ExitCode {
 #[derive(Default)]
 struct Shared {
     stop: AtomicBool,
+    muted: AtomicBool,
     error: Mutex<Option<String>>,
 }
 
@@ -163,6 +186,25 @@ impl Shared {
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
+
+    fn is_muted(&self) -> bool {
+        self.muted.load(Ordering::Acquire)
+    }
+}
+
+/// Applies control-fd command bytes in arrival order.
+/// Returns `true` if one or more flush (`F`) commands were seen.
+fn apply_control_commands(commands: &[u8], muted: &AtomicBool) -> bool {
+    let mut flush = false;
+    for &cmd in commands {
+        match cmd {
+            FLUSH => flush = true,
+            MUTE => muted.store(true, Ordering::Release),
+            UNMUTE => muted.store(false, Ordering::Release),
+            _ => {}
+        }
+    }
+    flush
 }
 
 fn run(config: RunConfig) -> ExitCode {
@@ -174,10 +216,11 @@ fn run(config: RunConfig) -> ExitCode {
             Err(message) => return fail(&message),
         };
     let (input_rate, output_rate) = (devices.input_rate, devices.output_rate);
-    let mut processor = match Processor::with_capture_rate(
+    let mut processor = match Processor::with_options(
         input_rate,
         output_rate,
         config.capture_rate,
+        config.frame_ms,
         echo_cancel,
     ) {
         Ok(p) => p,
@@ -192,6 +235,18 @@ fn run(config: RunConfig) -> ExitCode {
         Err(message) => return fail(&message),
     };
     let shared = Arc::new(Shared::default());
+
+    if devices::separate_clock_domains(
+        devices.input_name.as_deref(),
+        devices.output_name.as_deref(),
+    ) {
+        event(json!({
+            "event": "device_warning",
+            "reason": "separate_clock_domains",
+            "input": devices.input_name.as_deref().unwrap_or(""),
+            "output": devices.output_name.as_deref().unwrap_or(""),
+        }));
+    }
 
     // Reader: drains stdin as fast as it arrives so no stale audio waits in the pipe.
     // Not joined: it may sit in a blocking read when the main loop exits.
@@ -246,7 +301,7 @@ fn run(config: RunConfig) -> ExitCode {
                     // EOF on the control fd is not an error: flush is just no longer possible.
                     Ok(0) => break,
                     Ok(n) => {
-                        if commands[..n].contains(&FLUSH) {
+                        if apply_control_commands(&commands[..n], &shared.muted) {
                             playout.flush();
                         }
                     }
@@ -265,6 +320,7 @@ fn run(config: RunConfig) -> ExitCode {
         "inputRate": input_rate,
         "outputRate": output_rate,
         "captureRate": config.capture_rate,
+        "frameMs": config.frame_ms,
         "maxPlayoutMs": playback_queue_ms,
     }));
 
@@ -290,7 +346,9 @@ fn run(config: RunConfig) -> ExitCode {
         while let Some(frame) = buffers.capture.pop() {
             busy = true;
             wire.clear();
-            if let Err(message) = processor.capture(&frame, Instant::now, &mut wire) {
+            if let Err(message) =
+                processor.capture_with_mute(&frame, Instant::now, shared.is_muted(), &mut wire)
+            {
                 shared.stop.store(true, Ordering::Release);
                 return fail(message);
             }
@@ -334,6 +392,7 @@ mod tests {
             Ok(Command::Run(RunConfig {
                 control_fd: None,
                 capture_rate: 24_000,
+                frame_ms: 20,
                 max_playout_ms: None,
             }))
         );
@@ -343,17 +402,38 @@ mod tests {
                 "3",
                 "--capture-rate",
                 "16000",
+                "--frame-ms",
+                "40",
                 "--max-playout-ms",
                 "250"
             ])),
             Ok(Command::Run(RunConfig {
                 control_fd: Some(3),
                 capture_rate: 16_000,
+                frame_ms: 40,
                 max_playout_ms: Some(250),
             }))
         );
         assert!(parse_args(&s(&["--capture-rate", "8000"])).is_err());
+        assert!(parse_args(&s(&["--frame-ms", "10"])).is_err());
+        assert!(parse_args(&s(&["--frame-ms", "30"])).is_err());
         assert!(parse_args(&s(&["--max-playout-ms", "10"])).is_err());
         assert!(parse_args(&s(&["--control-fd", "2"])).is_err());
+    }
+
+    #[test]
+    fn control_commands_apply_flush_mute_unmute_in_order() {
+        let muted = AtomicBool::new(false);
+        assert!(!apply_control_commands(b"M", &muted));
+        assert!(muted.load(Ordering::Acquire));
+
+        assert!(apply_control_commands(b"FMU", &muted));
+        assert!(!muted.load(Ordering::Acquire));
+
+        assert!(apply_control_commands(b"xUF?M", &muted));
+        assert!(muted.load(Ordering::Acquire));
+
+        assert!(!apply_control_commands(b"U", &muted));
+        assert!(!muted.load(Ordering::Acquire));
     }
 }

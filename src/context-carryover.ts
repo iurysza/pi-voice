@@ -241,17 +241,22 @@ export interface BranchSource {
   readonly sessionManager?: { readonly getBranch?: () => readonly unknown[] } | undefined;
 }
 
-/** Reads the active branch and returns the carryover block, or '' when nothing is available. Never throws. */
-export function sessionCarryover(ctx: BranchSource | undefined, limits: CarryoverLimits = DEFAULT_CARRYOVER_LIMITS): string {
+/** Reads the active branch and returns bounded carryover messages, or [] when nothing is available. Never throws. */
+export function sessionCarryoverMessages(ctx: BranchSource | undefined, limits: CarryoverLimits = DEFAULT_CARRYOVER_LIMITS): CarryoverMessage[] {
   try {
     const branch = ctx?.sessionManager?.getBranch?.();
 
-    if (!Array.isArray(branch) || branch.length === 0) return '';
+    if (!Array.isArray(branch) || branch.length === 0) return [];
 
-    return formatCarryover(boundCarryover(carryoverTurns(branch), limits));
+    return boundCarryover(carryoverTurns(branch), limits);
   } catch {
-    return '';
+    return [];
   }
+}
+
+/** Reads the active branch and returns the carryover block, or '' when nothing is available. Never throws. */
+export function sessionCarryover(ctx: BranchSource | undefined, limits: CarryoverLimits = DEFAULT_CARRYOVER_LIMITS): string {
+  return formatCarryover(sessionCarryoverMessages(ctx, limits));
 }
 
 export function withCarryover(instructions: string, carryover: string): string {

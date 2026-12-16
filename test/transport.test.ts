@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Redacted } from 'effect';
-import { audioAppend } from '../src/protocol.ts';
+import { createOpenAiLiveSession } from '../src/openai-live.ts';
 import { LIVE_INSTRUCTIONS } from '../src/prompt.ts';
-import { createWebsocketTransport, MAX_PENDING_FRAMES, transportErrorMessage, type HeaderSocket } from '../src/transport.ts';
+import { MAX_PENDING_FRAMES, transportErrorMessage, type HeaderSocket } from '../src/voice-session.ts';
 
 test('websocket ErrorEvent-shaped payloads keep the underlying cause', () => {
   assert.equal(transportErrorMessage(new Error('connect ECONNREFUSED')), 'connect ECONNREFUSED');
@@ -21,9 +21,9 @@ test('GA websocket handshake omits the retired beta header', async () => {
     on() { /* unused */ },
   };
 
-  const transport = createWebsocketTransport({
+  const session = createOpenAiLiveSession({
     apiKey: Redacted.make('sk-test'),
-    model: 'gpt-realtime',
+    model: 'gpt-realtime-2.1',
     voice: 'marin',
     instructions: LIVE_INSTRUCTIONS,
     wsUrl: 'wss://api.openai.com/v1/realtime',
@@ -36,7 +36,7 @@ test('GA websocket handshake omits the retired beta header', async () => {
 
   assert.equal(headers?.Authorization?.startsWith('Bearer '), true);
   assert.equal(headers && Object.hasOwn(headers, 'OpenAI-Beta'), false);
-  await transport.close();
+  await session.complete();
 });
 
 test('pre-open audio frames preserve session.update and configured interruption settings', async () => {
@@ -49,9 +49,9 @@ test('pre-open audio frames preserve session.update and configured interruption 
     on(event, listener) { listeners.set(event, listener); },
   };
 
-  const transport = createWebsocketTransport({
+  const session = createOpenAiLiveSession({
     apiKey: Redacted.make('sk-test'),
-    model: 'gpt-realtime',
+    model: 'gpt-realtime-2.1',
     voice: 'marin',
     instructions: LIVE_INSTRUCTIONS,
     wsUrl: 'wss://api.openai.com/v1/realtime',
@@ -59,10 +59,10 @@ test('pre-open audio frames preserve session.update and configured interruption 
     createSocket: () => socket,
   });
 
-  await transport.start({ instructions: LIVE_INSTRUCTIONS, voice: 'marin', model: 'gpt-realtime' });
+  await session.start({ instructions: LIVE_INSTRUCTIONS, voice: 'marin', model: 'gpt-realtime-2.1' });
 
   for (let index = 0; index < MAX_PENDING_FRAMES + 5; index += 1) {
-    transport.send(audioAppend('qq=='));
+    session.sendAudio(Buffer.from([1, 2]));
   }
 
   listeners.get('open')?.();
@@ -74,7 +74,7 @@ test('pre-open audio frames preserve session.update and configured interruption 
   assert.deepEqual(first.session?.audio?.input?.turn_detection, { type: 'server_vad', threshold: 0.9, prefix_padding_ms: 300, silence_duration_ms: 1200, interrupt_response: false });
   assert.ok(sent.some(value => value.includes('delegate_to_pi')));
   assert.equal(sent.filter(value => value.includes('input_audio_buffer.append')).length, MAX_PENDING_FRAMES);
-  await transport.close();
+  await session.complete();
 });
 
 test('live instructions keep always-delegate and do-not-read-formatted-content rules', () => {

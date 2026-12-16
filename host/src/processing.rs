@@ -1,6 +1,6 @@
-//! Echo cancellation, noise suppression and AGC at 48 kHz, output at 24 kHz s16le.
+//! Echo cancellation, noise suppression and AGC at 48 kHz, output at 16 kHz or 24 kHz s16le.
 //! Adapted from Codex `voice-host/src/processing.rs` (Apache-2.0, openai/codex
-//! rust-v0.155.0); the Opus encoder is replaced by a 24 kHz resampler.
+//! rust-v0.155.0); the Opus encoder is replaced by a configurable capture resampler.
 
 use std::time::Duration;
 use std::time::Instant;
@@ -21,15 +21,19 @@ use crate::resample::Result;
 use crate::resample::Stream;
 
 pub const MAX_PROCESSING_DELAY: Duration = Duration::from_millis(500);
-/// Wire format rate and block: 480 samples = 20 ms.
+/// Playback wire format rate: 24 kHz s16le mono.
 pub const WIRE_RATE: u32 = 24_000;
-pub const WIRE_BLOCK: usize = 480;
+/// Supported capture output wire rates.
+pub const CAPTURE_RATE_16K: u32 = 16_000;
+pub const CAPTURE_RATE_24K: u32 = 24_000;
 
 pub struct Processor {
     capture: Converter,
     render: Converter,
     apm: AudioProcessing,
     echo_cancel: bool,
+    capture_rate: u32,
+    capture_block: usize,
     out: Stream,
     pending: Vec<f32>,
     render_delay: i64,
@@ -52,20 +56,42 @@ fn build_apm(echo_cancel: bool) -> AudioProcessing {
 }
 
 impl Processor {
+    #[cfg(test)]
     pub fn new(input_rate: u32, output_rate: u32, echo_cancel: bool) -> Result<Self> {
+        Self::with_capture_rate(input_rate, output_rate, CAPTURE_RATE_24K, echo_cancel)
+    }
+
+    pub fn with_capture_rate(
+        input_rate: u32,
+        output_rate: u32,
+        capture_rate: u32,
+        echo_cancel: bool,
+    ) -> Result<Self> {
+        if capture_rate != CAPTURE_RATE_16K && capture_rate != CAPTURE_RATE_24K {
+            return Err("unsupported capture rate");
+        }
+        // 20 ms wire blocks: 320 samples (640 B) at 16 kHz, 480 samples (960 B) at 24 kHz.
+        let capture_block = (capture_rate as usize) / 50;
         Ok(Self {
             capture: Converter::new(input_rate)?,
             render: Converter::new(output_rate)?,
             apm: build_apm(echo_cancel),
             echo_cancel,
-            out: Stream::new(APM_RATE, WIRE_RATE)?,
+            capture_rate,
+            capture_block,
+            out: Stream::new(APM_RATE, capture_rate)?,
             pending: Vec::new(),
             render_delay: 0,
         })
     }
 
     fn reset(&mut self) -> Result<()> {
-        *self = Self::new(self.capture.rate, self.render.rate, self.echo_cancel)?;
+        *self = Self::with_capture_rate(
+            self.capture.rate,
+            self.render.rate,
+            self.capture_rate,
+            self.echo_cancel,
+        )?;
         Ok(())
     }
 
@@ -87,7 +113,7 @@ impl Processor {
         Ok(())
     }
 
-    /// Processes one capture block; appends 960-byte s16le blocks (20 ms at 24 kHz) to `out`.
+    /// Processes one capture block; appends 20 ms s16le blocks (640 B at 16 kHz or 960 B at 24 kHz) to `out`.
     pub fn capture(
         &mut self,
         frame: &Frame,
@@ -123,8 +149,8 @@ impl Processor {
             }
             self.out.push(&output)?;
             self.out.drain_into(&mut self.pending);
-            while self.pending.len() >= WIRE_BLOCK {
-                for sample in self.pending.drain(..WIRE_BLOCK) {
+            while self.pending.len() >= self.capture_block {
+                for sample in self.pending.drain(..self.capture_block) {
                     let value = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
                     out.extend_from_slice(&value.to_le_bytes());
                 }
@@ -204,6 +230,26 @@ mod tests {
             }
         }
         assert_eq!(err, Some("voice processing fell behind"));
+    }
+
+    #[test]
+    fn capture_emits_20ms_s16le_blocks_at_16khz() {
+        let mut p = Processor::with_capture_rate(48_000, 48_000, CAPTURE_RATE_16K, true).unwrap();
+        let t0 = Instant::now();
+        let mut out = Vec::new();
+        for n in 0..187 {
+            let at = t0 + Duration::from_secs_f64((n * 256) as f64 / 48_000.0);
+            let f = frame(at, |i| 0.3 * (i as f32 * 0.0654).sin(), n * 256);
+            p.capture(
+                &f,
+                || t0 + Duration::from_secs_f64((n * 256) as f64 / 48_000.0 + 0.01),
+                &mut out,
+            )
+            .unwrap();
+        }
+        assert_eq!(out.len() % 640, 0);
+        // ~1 s in at 16 kHz (320 samples = 640 B per 20 ms): at least 40 blocks.
+        assert!(out.len() / 640 >= 40, "got {} blocks", out.len() / 640);
     }
 
     #[test]

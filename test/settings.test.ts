@@ -15,19 +15,40 @@ test('missing settings files use defaults and never invent API keys', async () =
   assert.equal('apiKey' in loaded.settings, false);
 });
 
-test('halfDuplex defaults on and invalid values fall back independently', async t => {
+test('echoGuard defaults to auto, ignores stale halfDuplex:true, honors legacy halfDuplex:false, and validates independently', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-voice-echo-settings-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const file = path.join(root, 'settings.json');
   const missing = await Effect.runPromise(loadSettings(file));
-  assert.equal(missing.settings.halfDuplex, true);
+  assert.equal(missing.settings.echoGuard, 'auto');
+  assert.equal(missing.settings.thinkingLevel, 'medium');
+  assert.equal(missing.settings.googleSearch, false);
+  assert.equal(missing.settings.duplexStyle, 'balanced');
+
+  // Legacy halfDuplex: true from old settings files is ignored in favor of auto (full-duplex with AEC).
+  fs.writeFileSync(file, JSON.stringify({ halfDuplex: true }));
+  const stale = await Effect.runPromise(loadSettings(file));
+  assert.equal(stale.settings.echoGuard, 'auto');
+  assert.deepEqual(stale.diagnostics, []);
+
+  // Legacy halfDuplex: false still maps cleanly to off.
   fs.writeFileSync(file, JSON.stringify({ halfDuplex: false }));
   const disabled = await Effect.runPromise(loadSettings(file));
-  assert.equal(disabled.settings.halfDuplex, false);
+  assert.equal(disabled.settings.echoGuard, 'off');
   assert.deepEqual(disabled.diagnostics, []);
+
+  // Explicit echoGuard: on overrides auto.
+  fs.writeFileSync(file, JSON.stringify({ echoGuard: 'on', thinkingLevel: 'high', googleSearch: true, duplexStyle: 'sparring' }));
+  const explicit = await Effect.runPromise(loadSettings(file));
+  assert.equal(explicit.settings.echoGuard, 'on');
+  assert.equal(explicit.settings.thinkingLevel, 'high');
+  assert.equal(explicit.settings.googleSearch, true);
+  assert.equal(explicit.settings.duplexStyle, 'sparring');
+  assert.deepEqual(explicit.diagnostics, []);
+
   fs.writeFileSync(file, JSON.stringify({ halfDuplex: 'yes', voice: 'cedar', interruptResponse: false, playbackPaddingMs: 0 }));
   const invalid = await Effect.runPromise(loadSettings(file));
-  assert.equal(invalid.settings.halfDuplex, true);
+  assert.equal(invalid.settings.echoGuard, 'auto');
   assert.equal(invalid.settings.voice, 'cedar');
   assert.equal(invalid.settings.interruptResponse, false);
   assert.equal(invalid.settings.playbackPaddingMs, 0);
@@ -131,7 +152,7 @@ test('showBackendMessages is opt-in and invalid values fall back independently',
   assert.ok(Option.isNone(parseBoundedNumber('700.5', VadSilence)));
 });
 
-test('strip, audio host and shortcut settings default, validate and report explicit halfDuplex', async t => {
+test('strip, audio host and shortcut settings default and validate independently', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-new-keys-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'settings.json');
@@ -139,12 +160,10 @@ test('strip, audio host and shortcut settings default, validate and report expli
   assert.equal(missing.settings.audioHost, 'auto');
   assert.equal(missing.settings.muteShortcut, 'alt+m');
   assert.equal(missing.settings.showStrip, true);
-  assert.equal(missing.halfDuplexExplicit, false);
-  fs.writeFileSync(file, JSON.stringify({}));
-  assert.equal((await Effect.runPromise(loadSettings(file))).halfDuplexExplicit, false);
-  fs.writeFileSync(file, JSON.stringify({ audioHost: 'sox', muteShortcut: 'alt+m', showStrip: false, halfDuplex: false }));
+  assert.equal(missing.settings.echoGuard, 'auto');
+  fs.writeFileSync(file, JSON.stringify({ audioHost: 'sox', muteShortcut: 'alt+m', showStrip: false, echoGuard: 'off' }));
   const set = await Effect.runPromise(loadSettings(file));
-  assert.deepEqual([set.settings.audioHost, set.settings.muteShortcut, set.settings.showStrip, set.halfDuplexExplicit], ['sox', 'alt+m', false, true]);
+  assert.deepEqual([set.settings.audioHost, set.settings.muteShortcut, set.settings.showStrip, set.settings.echoGuard], ['sox', 'alt+m', false, 'off']);
   fs.writeFileSync(file, JSON.stringify({ audioHost: 'wasm', muteShortcut: '', showStrip: 'no' }));
   const bad = await Effect.runPromise(loadSettings(file));
   assert.deepEqual([bad.settings.audioHost, bad.settings.muteShortcut, bad.settings.showStrip], ['auto', 'alt+m', true]);

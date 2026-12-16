@@ -7,7 +7,7 @@ import { EventEmitter } from 'node:events';
 import type { ExtensionAPI, MessageRenderer } from '@earendil-works/pi-coding-agent';
 import { Option, Redacted, Schema } from 'effect';
 import { createFakeMedia } from '../src/media.ts';
-import { createFakeTransport, type HeaderSocket } from '../src/transport.ts';
+import { DELEGATE_TOOL_NAME, createFakeVoiceSession, type HeaderSocket } from '../src/voice-session.ts';
 import voiceExtension from '../extensions/voice.ts';
 import { STATUS_GLYPH } from '../src/domain.ts';
 import { CLOSE, DELEGATION_CUSTOM_TYPE, wrapDelegation } from '../src/delegation.ts';
@@ -131,8 +131,8 @@ function fakePi() {
 test('voice command starts a fake session and delegates through a visible custom message', async () => {
   const pi = fakePi();
   const media = createFakeMedia();
-  const transport = createFakeTransport();
-  voiceExtension(pi.api, { media, transport, fake: true, apiKey: Redacted.make('test-key'), settingsPath: isolatedSettingsPath() });
+  const session = createFakeVoiceSession();
+  voiceExtension(pi.api, { media, session, fake: true, apiKey: Redacted.make('test-key'), settingsPath: isolatedSettingsPath() });
   await pi.commands.get('voice')?.handler('start', pi.ctx);
   assert.equal(renderedWidget(pi.ui), `accent:${STATUS_GLYPH.listening}  listening`);
   assert.equal(pi.ui.status.get('pi-voice'), `accent:${STATUS_GLYPH.listening}`);
@@ -140,7 +140,7 @@ test('voice command starts a fake session and delegates through a visible custom
     record.channel === '@iurysza/pi-ext/footer-slot/register/v1'
     && (record.data as { id?: string; placement?: string }).id === 'pi-voice'
     && (record.data as { placement?: string }).placement === 'aux'));
-  transport.emit({ type: 'handoff', callId: 'c1', request: 'run the tests' });
+  session.emit({ type: 'toolCall', callId: 'c1', name: DELEGATE_TOOL_NAME, args: { request: 'run the tests' } });
   assert.equal(pi.messages.length, 1);
   assert.equal(pi.messages[0]?.display, true);
   assert.ok(pi.renderers.has('pi-voice.delegation'));
@@ -151,7 +151,7 @@ test('voice command starts a fake session and delegates through a visible custom
     { role: 'assistant', content: 'tests passed' },
   ] });
   pi.events.emit('agent_settled', {}, pi.ctx);
-  assert.ok(transport.sent.some(value => JSON.stringify(value).includes('[BACKEND] tests passed')));
+  assert.ok(session.sent.some(value => JSON.stringify(value).includes('tests passed')));
   await pi.commands.get('voice')?.handler('stop', pi.ctx);
   assert.equal(pi.ui.status.get('pi-voice'), undefined);
   await pi.events.emit('session_shutdown');
@@ -167,10 +167,10 @@ test('stopping voice while a delegated turn is pending injects nothing afterward
   fs.writeFileSync(settingsPath, JSON.stringify({ showBackendMessages: true }));
   const pi = fakePi();
   const media = createFakeMedia();
-  const transport = createFakeTransport();
-  voiceExtension(pi.api, { media, transport, fake: true, settingsPath });
+  const session = createFakeVoiceSession();
+  voiceExtension(pi.api, { media, session, fake: true, settingsPath });
   await pi.commands.get('voice')?.handler('start', pi.ctx);
-  transport.emit({ type: 'handoff', callId: 'c-late', request: 'run tests' });
+  session.emit({ type: 'toolCall', callId: 'c-late', name: DELEGATE_TOOL_NAME, args: { request: 'run tests' } });
   const stored = pi.messages[0];
 
   assert.ok(stored);
@@ -178,7 +178,7 @@ test('stopping voice while a delegated turn is pending injects nothing afterward
   assert.equal(stored.content.includes('voice_reply_format'), false);
 
   const delegation = { role: 'custom', ...stored };
-  const sentBefore = transport.sent.length;
+  const sentBefore = session.sent.length;
   await pi.commands.get('voice')?.handler('stop', pi.ctx);
   pi.events.emit('message_start', { message: delegation });
   pi.events.emit('agent_end', { messages: [delegation, {
@@ -187,7 +187,7 @@ test('stopping voice while a delegated turn is pending injects nothing afterward
   pi.events.emit('agent_settled', {}, pi.ctx);
 
   assert.equal(pi.ui.entries.some(entry => entry.customType === 'pi-voice.backend'), false);
-  assert.equal(transport.sent.slice(sentBefore).some(value => /function_call_output|\[BACKEND\]|response\.create/.test(JSON.stringify(value))), false);
+  assert.equal(session.sent.slice(sentBefore).some(value => /toolResult|contextText/.test(JSON.stringify(value))), false);
   assert.deepEqual(media.playback, []);
 
   const legacy = { ...delegation, content: stored.content.replace(CLOSE, `  <voice_reply_format>legacy instruction</voice_reply_format>\n${CLOSE}`) };
@@ -203,10 +203,10 @@ test('the reply format is offered only during a live voice turn', async t => {
   t.after(() => fs.rmSync(path.dirname(settingsPath), { recursive: true, force: true }));
   const pi = fakePi();
   const media = createFakeMedia();
-  const transport = createFakeTransport();
-  voiceExtension(pi.api, { media, transport, fake: true, settingsPath });
+  const session = createFakeVoiceSession();
+  voiceExtension(pi.api, { media, session, fake: true, settingsPath });
   await pi.commands.get('voice')?.handler('start', pi.ctx);
-  transport.emit({ type: 'handoff', callId: 'c-format', request: 'run tests' });
+  session.emit({ type: 'toolCall', callId: 'c-format', name: DELEGATE_TOOL_NAME, args: { request: 'run tests' } });
   const stored = pi.messages[0];
 
   assert.ok(stored);
@@ -253,10 +253,10 @@ for (const boundary of ['input', 'message_start'] as const) {
     t.after(() => fs.rmSync(path.dirname(settingsPath), { recursive: true, force: true }));
     const pi = fakePi();
     const media = createFakeMedia();
-    const transport = createFakeTransport();
-    voiceExtension(pi.api, { media, transport, fake: true, settingsPath });
+    const session = createFakeVoiceSession();
+    voiceExtension(pi.api, { media, session, fake: true, settingsPath });
     await pi.commands.get('voice')?.handler('start', pi.ctx);
-    transport.emit({ type: 'handoff', callId: 'c-steer', request: 'run tests' });
+    session.emit({ type: 'toolCall', callId: 'c-steer', name: DELEGATE_TOOL_NAME, args: { request: 'run tests' } });
     const stored = pi.messages[0];
     assert.ok(stored);
     const delegation = { role: 'custom', ...stored };
@@ -292,10 +292,10 @@ test('a late result from a stopped voice session is not spoken by a restarted se
   fs.writeFileSync(settingsPath, JSON.stringify({ showBackendMessages: true }));
   const pi = fakePi();
   const media = createFakeMedia();
-  const transport = createFakeTransport();
-  voiceExtension(pi.api, { media, transport, fake: true, settingsPath });
+  const session = createFakeVoiceSession();
+  voiceExtension(pi.api, { media, session, fake: true, settingsPath });
   await pi.commands.get('voice')?.handler('start', pi.ctx);
-  transport.emit({ type: 'handoff', callId: 'c-old', request: 'old task' });
+  session.emit({ type: 'toolCall', callId: 'c-old', name: DELEGATE_TOOL_NAME, args: { request: 'old task' } });
   const stored = pi.messages[0];
 
   assert.ok(stored);
@@ -304,14 +304,14 @@ test('a late result from a stopped voice session is not spoken by a restarted se
   pi.events.emit('message_start', { message: delegation });
   await pi.commands.get('voice')?.handler('stop', pi.ctx);
   await pi.commands.get('voice')?.handler('start', pi.ctx);
-  transport.emit({ type: 'handoff', callId: 'c-new', request: 'new task' });
-  const sentAfterRestart = transport.sent.length;
+  session.emit({ type: 'toolCall', callId: 'c-new', name: DELEGATE_TOOL_NAME, args: { request: 'new task' } });
+  const sentAfterRestart = session.sent.length;
   pi.events.emit('agent_end', { messages: [delegation, {
     role: 'assistant', content: '<voice_result><answer>old answer</answer></voice_result>',
   }] });
   pi.events.emit('agent_settled', {}, pi.ctx);
 
-  assert.equal(transport.sent.slice(sentAfterRestart).some(value => /c-old|old answer|function_call_output|\[BACKEND\]|response\.create/.test(JSON.stringify(value))), false);
+  assert.equal(session.sent.slice(sentAfterRestart).some(value => /c-old|old answer|toolResult|contextText/.test(JSON.stringify(value))), false);
   assert.equal(pi.ui.entries.some(entry => entry.customType === 'pi-voice.backend'), false);
   assert.deepEqual(media.playback, []);
 
@@ -323,28 +323,28 @@ test('a late result from a stopped voice session is not spoken by a restarted se
     role: 'assistant', content: '<voice_result><answer>new answer</answer></voice_result>',
   }] });
   pi.events.emit('agent_settled', {}, pi.ctx);
-  const newOutput = transport.sent.slice(sentAfterRestart).map(value => JSON.stringify(value));
+  const newOutput = session.sent.slice(sentAfterRestart).map(value => JSON.stringify(value));
 
-  assert.equal(newOutput.filter(value => value.includes('"call_id":"c-new"')).length, 1);
-  assert.equal(newOutput.some(value => value.includes('[BACKEND] new answer')), true);
+  assert.equal(newOutput.filter(value => value.includes('"callId":"c-new"')).length, 1);
+  assert.equal(newOutput.some(value => value.includes('new answer')), true);
   assert.deepEqual(pi.ui.entries, [{ customType: 'pi-voice.backend', data: { answer: 'new answer', returnedToVoice: true } }]);
 
   await pi.commands.get('voice')?.handler('stop', pi.ctx);
 });
 
-test('the default echo guard drops mic frames while the assistant speaks', async t => {
+test('the default echo guard drops mic frames without AEC while the assistant speaks', async t => {
   const settingsPath = isolatedSettingsPath();
   t.after(() => fs.rmSync(path.dirname(settingsPath), { recursive: true, force: true }));
   const pi = fakePi();
   const media = createFakeMedia();
-  const transport = createFakeTransport();
-  voiceExtension(pi.api, { media, transport, fake: true, settingsPath });
+  const session = createFakeVoiceSession();
+  voiceExtension(pi.api, { media, session, fake: true, settingsPath });
   await pi.commands.get('voice')?.handler('start', pi.ctx);
-  transport.emit({ type: 'audio_out', audio: Buffer.alloc(4800).toString('base64'), sampleRate: 24000 });
+  session.emit({ type: 'audio', pcm24k: Buffer.alloc(4800) });
   assert.equal(renderedWidget(pi.ui), `success:${STATUS_GLYPH.speaking}  speaking`);
-  const sentBeforeCapture = transport.sent.length;
+  const sentBeforeCapture = session.sent.length;
   media.emitCapture(Buffer.from('frame-bytes'));
-  assert.equal(transport.sent.slice(sentBeforeCapture).some(value => JSON.stringify(value).includes('input_audio_buffer.append')), false);
+  assert.equal(session.sent.slice(sentBeforeCapture).some(value => (value as { type?: string }).type === 'audio'), false);
   await pi.commands.get('voice')?.handler('stop', pi.ctx);
 });
 
@@ -353,10 +353,10 @@ test('a fatal transport error leaves an error status until stop', async t => {
   t.after(() => fs.rmSync(path.dirname(settingsPath), { recursive: true, force: true }));
   const pi = fakePi();
   const media = createFakeMedia();
-  const transport = createFakeTransport();
-  voiceExtension(pi.api, { media, transport, fake: true, settingsPath });
+  const session = createFakeVoiceSession();
+  voiceExtension(pi.api, { media, session, fake: true, settingsPath });
   await pi.commands.get('voice')?.handler('start', pi.ctx);
-  transport.emit({ type: 'error', message: 'quota', fatal: true });
+  session.emit({ type: 'error', message: 'quota', fatal: true });
 
   for (let turn = 0; turn < 5; turn++) await new Promise<void>(resolve => setImmediate(resolve));
 
@@ -391,8 +391,8 @@ test('websocket startup does not require a matching Pi package version', async (
 test('overlapping stop and start does not throw and leaves at most one session', async () => {
   const pi = fakePi();
   const media = createFakeMedia();
-  const transport = createFakeTransport();
-  voiceExtension(pi.api, { media, transport, fake: true, apiKey: Redacted.make('test-key'), settingsPath: isolatedSettingsPath() });
+  const session = createFakeVoiceSession();
+  voiceExtension(pi.api, { media, session, fake: true, apiKey: Redacted.make('test-key'), settingsPath: isolatedSettingsPath() });
   await pi.commands.get('voice')?.handler('start', pi.ctx);
   const stop = pi.commands.get('voice')?.handler('stop', pi.ctx);
   const start = pi.commands.get('voice')?.handler('start', pi.ctx);
@@ -404,53 +404,53 @@ test('overlapping stop and start does not throw and leaves at most one session',
 test('failed agent turns are not spoken as backend answers', async () => {
   const pi = fakePi();
   const media = createFakeMedia();
-  const transport = createFakeTransport();
-  voiceExtension(pi.api, { media, transport, fake: true, apiKey: Redacted.make('test-key'), settingsPath: isolatedSettingsPath() });
+  const session = createFakeVoiceSession();
+  voiceExtension(pi.api, { media, session, fake: true, apiKey: Redacted.make('test-key'), settingsPath: isolatedSettingsPath() });
   await pi.commands.get('voice')?.handler('start', pi.ctx);
-  transport.emit({ type: 'handoff', callId: 'c-fail', request: 'break' });
+  session.emit({ type: 'toolCall', callId: 'c-fail', name: DELEGATE_TOOL_NAME, args: { request: 'break' } });
   pi.events.emit('agent_end', { messages: [
     { customType: 'pi-voice.delegation', content: '<realtime_delegation>\n  <input>break</input>\n</realtime_delegation>' },
     { role: 'assistant', content: 'boom', errorMessage: 'tool failed' },
   ] });
   pi.events.emit('agent_settled', {}, pi.ctx);
-  assert.equal(transport.sent.filter(value => JSON.stringify(value).includes('[BACKEND] boom')).length, 0);
+  assert.equal(session.sent.filter(value => JSON.stringify(value).includes('boom')).length, 0);
   await pi.commands.get('voice')?.handler('stop', pi.ctx);
 });
 
 test('an in-flight coding turn is not spoken as the voice handoff result', async () => {
   const pi = fakePi();
   const media = createFakeMedia();
-  const transport = createFakeTransport();
-  voiceExtension(pi.api, { media, transport, fake: true, apiKey: Redacted.make('test-key'), settingsPath: isolatedSettingsPath() });
+  const session = createFakeVoiceSession();
+  voiceExtension(pi.api, { media, session, fake: true, apiKey: Redacted.make('test-key'), settingsPath: isolatedSettingsPath() });
   await pi.commands.get('voice')?.handler('start', pi.ctx);
-  transport.emit({ type: 'handoff', callId: 'c-voice', request: 'voice work' });
+  session.emit({ type: 'toolCall', callId: 'c-voice', name: DELEGATE_TOOL_NAME, args: { request: 'voice work' } });
   pi.events.emit('agent_end', { messages: [{ role: 'user', content: 'typed first' }, { role: 'assistant', content: 'old typed answer' }] });
   pi.events.emit('agent_settled', {}, pi.ctx);
-  assert.equal(transport.sent.filter(value => JSON.stringify(value).includes('[BACKEND] old typed answer')).length, 0);
+  assert.equal(session.sent.filter(value => JSON.stringify(value).includes('old typed answer')).length, 0);
   pi.events.emit('message_start', { message: { customType: 'pi-voice.delegation', content: pi.messages[0]?.content } });
   pi.events.emit('agent_end', { messages: [{ role: 'assistant', content: 'voice result' }] });
   pi.events.emit('agent_settled', {}, pi.ctx);
-  assert.ok(transport.sent.some(value => JSON.stringify(value).includes('[BACKEND] voice result')));
+  assert.ok(session.sent.some(value => JSON.stringify(value).includes('voice result')));
   await pi.commands.get('voice')?.handler('stop', pi.ctx);
 });
 
 test('a retried voice turn keeps the successful extract instead of acking twice', async () => {
   const pi = fakePi();
   const media = createFakeMedia();
-  const transport = createFakeTransport();
-  voiceExtension(pi.api, { media, transport, fake: true, apiKey: Redacted.make('test-key'), settingsPath: isolatedSettingsPath() });
+  const session = createFakeVoiceSession();
+  voiceExtension(pi.api, { media, session, fake: true, apiKey: Redacted.make('test-key'), settingsPath: isolatedSettingsPath() });
   await pi.commands.get('voice')?.handler('start', pi.ctx);
-  transport.emit({ type: 'handoff', callId: 'c-retry', request: 'retry work' });
+  session.emit({ type: 'toolCall', callId: 'c-retry', name: DELEGATE_TOOL_NAME, args: { request: 'retry work' } });
   pi.events.emit('agent_end', { messages: [
     { customType: 'pi-voice.delegation', content: pi.messages[0]?.content },
     { role: 'assistant', content: 'partial', errorMessage: 'retrying' },
   ] });
   pi.events.emit('agent_end', { messages: [{ role: 'assistant', content: 'final after retry' }] });
   pi.events.emit('agent_settled', {}, pi.ctx);
-  const sent = transport.sent.map(value => JSON.stringify(value));
-  assert.equal(sent.filter(value => value.includes('[BACKEND] final after retry')).length, 1);
-  assert.equal(sent.filter(value => value.includes('"call_id":"c-retry"')).length, 1);
-  assert.equal(sent.filter(value => value.includes('[BACKEND] partial')).length, 0);
+  const sent = session.sent.map(value => JSON.stringify(value));
+  assert.equal(sent.filter(value => value.includes('final after retry')).length, 1);
+  assert.equal(sent.filter(value => value.includes('"callId":"c-retry"')).length, 1);
+  assert.equal(sent.filter(value => value.includes('partial')).length, 0);
   await pi.commands.get('voice')?.handler('stop', pi.ctx);
 });
 
@@ -461,14 +461,14 @@ test('settings command saves preferences without starting audio, then startup us
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const pi = fakePi();
   const media = createFakeMedia();
-  const transport = createFakeTransport();
-  voiceExtension(pi.api, { media, transport, fake: true, settingsPath: path.join(root, 'settings.json') });
+  const session = createFakeVoiceSession();
+  voiceExtension(pi.api, { media, session, fake: true, settingsPath: path.join(root, 'settings.json') });
   pi.ui.overlayKeys = ['v', 'j', 's', 'b', 'a'];
   await pi.commands.get('voice')?.handler('settings', pi.ctx);
-  assert.equal(transport.sent.length, 0);
+  assert.equal(session.sent.length, 0);
   assert.equal(pi.messages.length, 0);
   await pi.commands.get('voice')?.handler('start', pi.ctx);
-  const start = JSON.stringify(transport.sent[0]);
+  const start = JSON.stringify(session.sent[0]);
   assert.match(start, /cedar/);
   assert.match(start, /British English accent/);
   assert.match(start, /delegate_to_pi/);
@@ -489,10 +489,10 @@ test('startup uses a saved custom base prompt without replacing style or tool ru
   }));
   const pi = fakePi();
   const media = createFakeMedia();
-  const transport = createFakeTransport();
-  voiceExtension(pi.api, { media, transport, fake: true, settingsPath: path.join(root, 'settings.json') });
+  const session = createFakeVoiceSession();
+  voiceExtension(pi.api, { media, session, fake: true, settingsPath: path.join(root, 'settings.json') });
   await pi.commands.get('voice')?.handler('start', pi.ctx);
-  const start = JSON.stringify(transport.sent[0]);
+  const start = JSON.stringify(session.sent[0]);
   assert.match(start, /Always delegate file work/);
   assert.match(start, /Keep it brief/);
   assert.equal(start.includes('You are the spoken face'), false);
@@ -502,8 +502,8 @@ test('startup uses a saved custom base prompt without replacing style or tool ru
 test('empty /voice opens the overlay and Start begins a session', async () => {
   const pi = fakePi();
   const media = createFakeMedia();
-  const transport = createFakeTransport();
-  voiceExtension(pi.api, { media, transport, fake: true, apiKey: Redacted.make('test-key'), settingsPath: isolatedSettingsPath() });
+  const session = createFakeVoiceSession();
+  voiceExtension(pi.api, { media, session, fake: true, apiKey: Redacted.make('test-key'), settingsPath: isolatedSettingsPath() });
   pi.ui.overlayKeys = ['s'];
   await pi.commands.get('voice')?.handler('', pi.ctx);
   assert.equal(renderedWidget(pi.ui), `accent:${STATUS_GLYPH.listening}  listening`);
@@ -517,10 +517,10 @@ test('Pi → voice cards are session entries, not coding-agent messages', async 
   fs.writeFileSync(path.join(root, 'settings.json'), JSON.stringify({ showBackendMessages: true }));
   const pi = fakePi();
   const media = createFakeMedia();
-  const transport = createFakeTransport();
-  voiceExtension(pi.api, { media, transport, fake: true, settingsPath: path.join(root, 'settings.json') });
+  const session = createFakeVoiceSession();
+  voiceExtension(pi.api, { media, session, fake: true, settingsPath: path.join(root, 'settings.json') });
   await pi.commands.get('voice')?.handler('start', pi.ctx);
-  transport.emit({ type: 'handoff', callId: 'c-back', request: 'summarise' });
+  session.emit({ type: 'toolCall', callId: 'c-back', name: DELEGATE_TOOL_NAME, args: { request: 'summarise' } });
   pi.events.emit('agent_end', { messages: [
     { customType: 'pi-voice.delegation', content: pi.messages[0]?.content },
     { role: 'assistant', content: 'done' },
@@ -537,24 +537,24 @@ test('live session settings that change the voice restart after confirm', async 
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const pi = fakePi();
   const media = createFakeMedia();
-  const transport = createFakeTransport();
-  voiceExtension(pi.api, { media, transport, fake: true, settingsPath: path.join(root, 'settings.json') });
+  const session = createFakeVoiceSession();
+  voiceExtension(pi.api, { media, session, fake: true, settingsPath: path.join(root, 'settings.json') });
   await pi.commands.get('voice')?.handler('start', pi.ctx);
   pi.ui.overlayKeys = ['v', 'j', 'a', 'r'];
   await pi.commands.get('voice')?.handler('settings', pi.ctx);
   assert.match(pi.ui.notices.at(-1)?.message ?? '', /Restarting/);
-  assert.ok(transport.sent.some(value => JSON.stringify(value).includes('cedar')));
+  assert.ok(session.sent.some(value => JSON.stringify(value).includes('cedar')));
   assert.equal(renderedWidget(pi.ui), `accent:${STATUS_GLYPH.listening}  listening`);
   await pi.commands.get('voice')?.handler('stop', pi.ctx);
 });
 
-test('stop still submits leftover user transcript as a coding turn', async () => {
+test('stop still submits leftover user transcript on turn-based sessions', async () => {
   const pi = fakePi();
   const media = createFakeMedia();
-  const transport = createFakeTransport();
-  voiceExtension(pi.api, { media, transport, fake: true, apiKey: Redacted.make('test-key'), settingsPath: isolatedSettingsPath() });
+  const session = createFakeVoiceSession({ fullDuplex: false });
+  voiceExtension(pi.api, { media, session, fake: true, apiKey: Redacted.make('test-key'), settingsPath: isolatedSettingsPath() });
   await pi.commands.get('voice')?.handler('start', pi.ctx);
-  transport.emit({ type: 'input_transcript_done', text: 'one last request' });
+  session.emit({ type: 'transcript', id: 'u1', source: 'user', delta: '', text: 'one last request', final: true });
   await pi.commands.get('voice')?.handler('stop', pi.ctx);
   assert.equal(pi.messages.length, 1);
   assert.match(pi.messages[0]?.content ?? '', /transcript_tail_flush/);
@@ -567,24 +567,24 @@ test('live restart does not submit leftover speech and audio still works', async
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const pi = fakePi();
   const media = createFakeMedia();
-  const transport = createFakeTransport();
-  voiceExtension(pi.api, { media, transport, fake: true, settingsPath: path.join(root, 'settings.json') });
+  const session = createFakeVoiceSession();
+  voiceExtension(pi.api, { media, session, fake: true, settingsPath: path.join(root, 'settings.json') });
   await pi.commands.get('voice')?.handler('start', pi.ctx);
-  transport.emit({ type: 'input_transcript_done', text: 'change the voice' });
+  session.emit({ type: 'transcript', id: 'u1', source: 'user', delta: '', text: 'change the voice', final: true });
   pi.ui.overlayKeys = ['v', 'j', 'a', 'r'];
   await pi.commands.get('voice')?.handler('settings', pi.ctx);
   assert.match(pi.ui.notices.at(-1)?.message ?? '', /Restarting/);
-  assert.equal(transport.sent.filter(value => Array.isArray(value) && value[0] === 'start').length, 2);
+  assert.equal(session.sent.filter(value => (value as { type?: string }).type === 'start').length, 2);
   assert.equal(pi.messages.length, 0);
   assert.equal(pi.ctx.isIdle(), true);
   assert.equal(renderedWidget(pi.ui), `accent:${STATUS_GLYPH.listening}  listening`);
-  const sentBeforeCapture = transport.sent.length;
+  const sentBeforeCapture = session.sent.length;
   media.emitCapture(Buffer.from('frame-bytes'));
-  assert.ok(transport.sent.slice(sentBeforeCapture).some(value => JSON.stringify(value).includes('input_audio_buffer.append')));
+  assert.ok(session.sent.slice(sentBeforeCapture).some(value => (value as { type?: string }).type === 'audio'));
   media.clearPlayback();
-  transport.emit({ type: 'audio_out', audio: Buffer.from('after-restart').toString('base64'), sampleRate: 24000 });
+  session.emit({ type: 'audio', pcm24k: Buffer.from('after-restart') });
   assert.equal(Buffer.concat(media.playback).toString(), 'after-restart');
-  transport.emit({ type: 'handoff', callId: 'after-restart', request: 'list the files' });
+  session.emit({ type: 'toolCall', callId: 'after-restart', name: DELEGATE_TOOL_NAME, args: { request: 'list the files' } });
   assert.equal(pi.messages.length, 1);
   await pi.commands.get('voice')?.handler('stop', pi.ctx);
 });
@@ -592,8 +592,8 @@ test('live restart does not submit leftover speech and audio still works', async
 test('strip widget replaces the status line and mute shortcut only acts on a live loop', async () => {
   const pi = fakePi();
   const media = createFakeMedia();
-  const transport = createFakeTransport();
-  voiceExtension(pi.api, { media, transport, fake: true, apiKey: Redacted.make('test-key'), settingsPath: stripSettingsPath() });
+  const session = createFakeVoiceSession();
+  voiceExtension(pi.api, { media, session, fake: true, apiKey: Redacted.make('test-key'), settingsPath: stripSettingsPath() });
   const shortcut = pi.shortcuts.get('alt+m');
   assert.ok(shortcut);
   await shortcut.handler(pi.ctx);
@@ -701,7 +701,7 @@ test('OpenAI Realtime startup seeds the last 3 Pi session turns in session.updat
   await pi.commands.get('voice')?.handler('stop', pi.ctx);
 });
 
-test('Gemini Live startup seeds the last 3 Pi session turns in interaction.create / setup and refreshes on reconnect', async t => {
+test('Gemini Live startup seeds the last 3 Pi session turns via silent create-time input on BOTH Duplex 1 and Live 1', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-gemini-carryover-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const settingsPath = path.join(root, 'settings.json');
@@ -720,7 +720,7 @@ test('Gemini Live startup seeds the last 3 Pi session turns in interaction.creat
 
   Object.assign(pi.ctx.sessionManager, { getBranch: () => branch });
 
-  const media = createFakeMedia();
+  const media = createFakeMedia(16_000);
   const sockets: Array<ReturnType<typeof scriptedSocket>> = [];
   voiceExtension(pi.api, {
     media,
@@ -739,18 +739,28 @@ test('Gemini Live startup seeds the last 3 Pi session turns in interaction.creat
   assert.equal(sockets.length, 1);
   sockets[0]?.fire('open');
   assert.equal(sockets[0]?.sent.length, 1);
-  const firstCreate = JSON.parse(sockets[0]?.sent[0] ?? '{}') as { event_type?: string; model?: string; system_instruction?: string };
+
+  const firstCreate = JSON.parse(sockets[0]?.sent[0] ?? '{}') as {
+    event_type?: string;
+    model?: string;
+    system_instruction?: string;
+    input?: Array<{ type?: string; text?: string }>;
+    input_mode?: string;
+  };
+
   assert.equal(firstCreate.event_type, 'interaction.create');
   assert.equal(firstCreate.model, 'gemini-live-duplex-1');
-  const firstPrompt = firstCreate.system_instruction ?? '';
-  assert.match(firstPrompt, /User: Turn 1: codename Saffron/);
-  assert.match(firstPrompt, /Assistant: Reply 3: timeout set to 45s/);
+  assert.equal(firstCreate.input_mode, 'silent');
+  assert.equal((firstCreate.system_instruction ?? '').includes('<recent_pi_context>'), false);
+  const firstSeed = firstCreate.input?.[0]?.text ?? '';
+  assert.match(firstSeed, /User: Turn 1: codename Saffron/);
+  assert.match(firstSeed, /Assistant: Reply 3: timeout set to 45s/);
   sockets[0]?.fire('message', JSON.stringify({ event_type: 'interaction.created', interaction_id: 'i1' }));
   assert.equal(sockets[0]?.sent.length, 1);
 
   await pi.commands.get('voice')?.handler('stop', pi.ctx);
 
-  // Switch to gemini-live-1 (BidiGenerateContent) and add a 4th turn; turn 1 must rotate out and turn 4 must appear.
+  // Switch to gemini-live-1 (ALSO Live Interactions API!) and add a 4th turn; turn 1 rotates out, turn 4 appears.
   await pi.commands.get('voice')?.handler('model gemini-live-1', pi.ctx);
   assert.match(pi.ui.notices.at(-1)?.message ?? '', /Voice model set to gemini-live-1/);
   await pi.commands.get('voice')?.handler('model', pi.ctx);
@@ -765,13 +775,22 @@ test('Gemini Live startup seeds the last 3 Pi session turns in interaction.creat
   assert.equal(sockets.length, 2);
   sockets[1]?.fire('open');
   assert.equal(sockets[1]?.sent.length, 1);
-  const secondSetup = JSON.parse(sockets[1]?.sent[0] ?? '{}') as { setup?: { model?: string; systemInstruction?: { parts?: Array<{ text?: string }> } } };
-  assert.equal(secondSetup.setup?.model, 'models/gemini-live-1');
-  const secondPrompt = secondSetup.setup?.systemInstruction?.parts?.[0]?.text ?? '';
-  assert.doesNotMatch(secondPrompt, /codename Saffron/);
-  assert.match(secondPrompt, /User: Turn 2: deploy target staging/);
-  assert.match(secondPrompt, /User: Turn 4: switch to Canary/);
-  assert.match(secondPrompt, /Assistant: Reply 4: Canary active/);
+
+  const secondCreate = JSON.parse(sockets[1]?.sent[0] ?? '{}') as {
+    event_type?: string;
+    model?: string;
+    input?: Array<{ type?: string; text?: string }>;
+    input_mode?: string;
+  };
+
+  assert.equal(secondCreate.event_type, 'interaction.create');
+  assert.equal(secondCreate.model, 'gemini-live-1');
+  assert.equal(secondCreate.input_mode, 'silent');
+  const secondSeed = secondCreate.input?.[0]?.text ?? '';
+  assert.doesNotMatch(secondSeed, /codename Saffron/);
+  assert.match(secondSeed, /User: Turn 2: deploy target staging/);
+  assert.match(secondSeed, /User: Turn 4: switch to Canary/);
+  assert.match(secondSeed, /Assistant: Reply 4: Canary active/);
 
   await pi.commands.get('voice')?.handler('stop', pi.ctx);
 
@@ -786,11 +805,12 @@ test('voice startup leaves instructions untouched when the Pi session has no tur
   const pi = fakePi();
   Object.assign(pi.ctx.sessionManager, { getBranch: () => [] });
   const media = createFakeMedia();
-  const transport = createFakeTransport();
-  voiceExtension(pi.api, { media, transport, fake: true, apiKey: Redacted.make('test-key'), settingsPath: isolatedSettingsPath() });
+  const session = createFakeVoiceSession();
+  voiceExtension(pi.api, { media, session, fake: true, apiKey: Redacted.make('test-key'), settingsPath: isolatedSettingsPath() });
   await pi.commands.get('voice')?.handler('start', pi.ctx);
-  const startCall = transport.sent[0] as [string, { instructions: string }] | undefined;
-  assert.equal(startCall?.[0], 'start');
-  assert.equal(startCall?.[1].instructions.includes('<recent_pi_context>'), false);
+  const startCall = session.sent[0] as { type?: string; instructions?: string; carryover?: unknown } | undefined;
+  assert.equal(startCall?.type, 'start');
+  assert.equal((startCall?.instructions ?? '').includes('<recent_pi_context>'), false);
+  assert.equal(startCall?.carryover, undefined);
   await pi.commands.get('voice')?.handler('stop', pi.ctx);
 });

@@ -10,13 +10,13 @@ import { ActionMenu } from '../src/action-menu.ts';
 import { DELEGATION_CUSTOM_TYPE, displayedReply, displayedStreamingReply, wrapDelegation } from '../src/delegation.ts';
 import { renderBackend, renderDelegation } from '../src/delegation-renderer.ts';
 import { applyTranscriptDelta, beginStart, boundText, completeTranscript, initialState, markBackendStarted, markTransportReady } from '../src/domain.ts';
-import { GeminiDecoder } from '../src/gemini.ts';
+import { GeminiLiveDecoder } from '../src/gemini-live.ts';
 import { createFakeMedia } from '../src/media.ts';
+import { parseOpenAiEvent } from '../src/openai-live.ts';
 import { PromptOverlay } from '../src/overlay.ts';
-import { parseInbound } from '../src/protocol.ts';
 import { stripModelFor } from '../src/strip-model.ts';
 import { extractSpeakableAssistant } from '../src/text.ts';
-import { createFakeTransport } from '../src/transport.ts';
+import { DELEGATE_TOOL_NAME, createFakeVoiceSession } from '../src/voice-session.ts';
 import { renderVoiceStrip, stripWidget, type VoiceStripModel } from '../src/voice-strip.ts';
 import voiceExtension from '../extensions/voice.ts';
 
@@ -236,20 +236,21 @@ test('displayedStreamingReply hides raw voice_result tags at every streaming pre
   assert.equal(displayedStreamingReply(codeDoc, true), codeDoc);
 });
 
-test('Gemini and OpenAI transcript delta streams assemble cleanly without duplication or broken UTF-16 surrogates', () => {
-  // Gemini: incremental deltas + duplicate finished snapshot + cumulative frame + CRLF/control chars.
-  const decoder = new GeminiDecoder();
+test('Gemini Live Interactions and OpenAI transcript delta streams assemble cleanly without duplication or broken UTF-16 surrogates', () => {
+  // Gemini Live Interactions: concurrent transcripts with CRLF/control chars.
+  const decoder = new GeminiLiveDecoder();
   const decode = (msg: Readonly<Record<string, unknown>>) => decoder.decode(JSON.stringify(msg));
 
-  assert.deepEqual(decode({ serverContent: { inputTranscription: { text: 'check ' } } }), [{ type: 'input_transcript_delta', delta: 'check ' }]);
-  assert.deepEqual(decode({ serverContent: { inputTranscription: { text: 'the logs\r\n\u0000' } } }), [{ type: 'input_transcript_delta', delta: 'the logs\n' }]);
-  // Duplicate final snapshot with finished: true must NOT double the transcript.
-  assert.deepEqual(decode({ serverContent: { inputTranscription: { text: 'check the logs', finished: true } } }), [{ type: 'input_transcript_done', text: 'check the logs' }]);
-
-  // Cumulative outputTranscription stream where a later chunk repeats the prefix.
-  assert.deepEqual(decode({ serverContent: { outputTranscription: { text: 'I checked the logs ' } } }), [{ type: 'output_transcript_delta', delta: 'I checked the logs ' }]);
-  assert.deepEqual(decode({ serverContent: { outputTranscription: { text: 'I checked the logs and found two bugs.' } } }), [{ type: 'output_transcript_delta', delta: 'and found two bugs.' }]);
-  assert.deepEqual(decode({ serverContent: { outputTranscription: { text: 'I checked the logs and found two bugs.', finished: true } } }), [{ type: 'output_transcript_done', text: 'I checked the logs and found two bugs.' }]);
+  decode({ event_type: 'output.transcript.start', transcript_id: 'tr_u', source: 'user' });
+  assert.deepEqual(decode({ event_type: 'output.transcript.delta', transcript_id: 'tr_u', text: 'check ', transcription_type: 'final' }), [
+    { type: 'transcript', id: 'tr_u', source: 'user', delta: 'check ', text: 'check ', final: false },
+  ]);
+  assert.deepEqual(decode({ event_type: 'output.transcript.delta', transcript_id: 'tr_u', text: 'the logs\r\n\u0000', transcription_type: 'final' }), [
+    { type: 'transcript', id: 'tr_u', source: 'user', delta: 'the logs\n', text: 'check the logs\n', final: false },
+  ]);
+  assert.deepEqual(decode({ event_type: 'output.transcript.stop', transcript_id: 'tr_u' }), [
+    { type: 'transcript', id: 'tr_u', source: 'user', delta: '', text: 'check the logs', final: true },
+  ]);
 
   // OpenAI Realtime transcript deltas + state accumulation.
   let state = markTransportReady(markBackendStarted(beginStart(initialState())));
@@ -260,10 +261,10 @@ test('Gemini and OpenAI transcript delta streams assemble cleanly without duplic
     { type: 'response.output_audio_transcript.delta', delta: 'passed.' },
     { type: 'response.output_audio_transcript.done', transcript: 'All tests passed.' },
   ]) {
-    const parsed = Option.getOrThrow(parseInbound(frame));
+    const parsed = Option.getOrThrow(parseOpenAiEvent(frame));
 
-    if (parsed.type === 'output_transcript_delta') state = applyTranscriptDelta(state, 'assistant', parsed.delta);
-    else if (parsed.type === 'output_transcript_done') state = completeTranscript(state, 'assistant', parsed.text);
+    if (parsed.type === 'transcript' && !parsed.final) state = applyTranscriptDelta(state, parsed.source, parsed.delta);
+    else if (parsed.type === 'transcript' && parsed.final) state = completeTranscript(state, parsed.source, parsed.text);
   }
 
   assert.equal(state.transcriptRole, 'assistant');
@@ -340,15 +341,15 @@ test('message_end hides voice_result in place while agent_end and agent_settled 
   const invoke = (name: string, event: unknown) => Promise.all((handlers.get(name) ?? []).map(fn => fn(event, ctx)));
 
   const media = createFakeMedia();
-  const transport = createFakeTransport();
-  voiceExtension(api as unknown as ExtensionAPI, { media, transport, fake: true, apiKey: Redacted.make('k'), settingsPath });
+  const session = createFakeVoiceSession();
+  voiceExtension(api as unknown as ExtensionAPI, { media, session, fake: true, apiKey: Redacted.make('k'), settingsPath });
 
   // Markdown transformer is registered and cleans live streaming replies.
   assert.equal(transformers.length, 1);
   assert.equal(transformers[0]!('<voice_result><summary>Checking</summary><answer>Found 2 issues</answ', { isStreaming: true }), 'Found 2 issues');
 
   await commands.get('voice')?.handler('start', ctx);
-  transport.emit({ type: 'handoff', callId: 'c-rt', request: 'Check the UI', summary: 'Check UI' });
+  session.emit({ type: 'toolCall', callId: 'c-rt', name: DELEGATE_TOOL_NAME, args: { request: 'Check the UI', summary: 'Check UI' } });
   const delegation = { role: 'custom', ...messages[0]! };
   await invoke('message_start', { message: delegation });
 
@@ -381,8 +382,8 @@ test('message_end hides voice_result in place while agent_end and agent_settled 
     data: { answer: 'Everything is clean now.', summary: 'UI fixed', returnedToVoice: true },
   }]);
 
-  const sentJson = transport.sent.map(item => JSON.stringify(item));
-  assert.ok(sentJson.some(item => item.includes('[BACKEND] Everything is clean now.')));
+  const sentJson = session.sent.map(item => JSON.stringify(item));
+  assert.ok(sentJson.some(item => item.includes('Everything is clean now.')));
   assert.equal(sentJson.some(item => item.includes('Detailed notes for transcript')), false);
 
   widget.dispose();

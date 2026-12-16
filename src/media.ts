@@ -8,10 +8,17 @@ import { VoiceError, atomic, requireValue } from './domain.ts';
 
 export const SAMPLE_RATE = 24000;
 
-export const FRAME_BYTES = 4800 * 2;
+export const CAPTURE_FRAME_MS = 40;
+
+export function frameBytesForRate(sampleRate: number): number {
+  return Math.round((sampleRate * CAPTURE_FRAME_MS) / 1000) * 2;
+}
+
+export const FRAME_BYTES = frameBytesForRate(SAMPLE_RATE);
 
 export interface Media {
   readonly kind: 'fake' | 'sox' | 'helper';
+  readonly captureSampleRate: number;
   readonly onCapture: (listener: (frame: Uint8Array) => void) => () => void;
   readonly onError: (listener: (message: string) => void) => () => void;
   readonly writePlayback: (buffer: Uint8Array) => void;
@@ -59,7 +66,7 @@ export function commandSampleRate(command: readonly string[] | null): string | u
   return index >= 0 ? command[index + 1] : undefined;
 }
 
-export function createFakeMedia(): FakeMedia {
+export function createFakeMedia(captureSampleRate = SAMPLE_RATE): FakeMedia {
   const events = new EventEmitter();
   const playback: Buffer[] = [];
   let closed = false;
@@ -67,6 +74,7 @@ export function createFakeMedia(): FakeMedia {
 
   const media: FakeMedia = {
     kind: 'fake',
+    captureSampleRate,
     playback,
     get captureEnabled() { return captureEnabled; },
     onCapture(listener) { events.on('capture', listener);
@@ -154,8 +162,8 @@ function stopProcess(child: SoxProcess | undefined): void {
   child.kill('SIGTERM');
 }
 
-export const acquireFakeMedia = Effect.fnUntraced(function*() {
-  const media = createFakeMedia();
+export const acquireFakeMedia = Effect.fnUntraced(function*(captureSampleRate = SAMPLE_RATE) {
+  const media = createFakeMedia(captureSampleRate);
   yield* Effect.acquireRelease(Effect.succeed(media), resource => Effect.promise(() => resource.close()));
 
   return media;
@@ -165,9 +173,14 @@ export const acquireSoxMedia = Effect.fn('acquireSoxMedia')(function*(options: {
   readonly captureCommand?: readonly string[] | null;
   readonly playbackCommand?: readonly string[] | null;
   readonly playbackPaddingMs?: number;
+  readonly captureRate?: number;
 }, spawnProcess: (command: readonly string[]) => Promise<SoxProcess> = spawnLive) {
-  const captureCommand = options.captureCommand ?? defaultCaptureCommand(SAMPLE_RATE);
+  const requestedCaptureRate = options.captureRate ?? SAMPLE_RATE;
+  const captureCommand = options.captureCommand ?? defaultCaptureCommand(requestedCaptureRate);
   const playbackCommand = options.playbackCommand ?? defaultPlaybackCommand(SAMPLE_RATE);
+  const parsedRate = Number(commandSampleRate(captureCommand));
+  const captureSampleRate = Number.isFinite(parsedRate) && parsedRate > 0 ? parsedRate : requestedCaptureRate;
+  const captureFrameBytes = frameBytesForRate(captureSampleRate);
   yield* atomic(() => {
     requireValue(captureCommand.length > 0 && playbackCommand.length > 0, 'Voice capture and playback commands are required.', 'media-missing');
   });
@@ -220,9 +233,9 @@ export const acquireSoxMedia = Effect.fn('acquireSoxMedia')(function*(options: {
       if (closed || !captureEnabled) return;
       pending = Buffer.concat([pending, chunk]);
 
-      while (pending.length >= FRAME_BYTES) {
-        const frame = pending.subarray(0, FRAME_BYTES);
-        pending = pending.subarray(FRAME_BYTES);
+      while (pending.length >= captureFrameBytes) {
+        const frame = pending.subarray(0, captureFrameBytes);
+        pending = pending.subarray(captureFrameBytes);
         events.emit('capture', frame);
       }
     }
@@ -299,6 +312,7 @@ export const acquireSoxMedia = Effect.fn('acquireSoxMedia')(function*(options: {
 
     return {
       kind: 'sox' as const,
+      captureSampleRate,
       onCapture(listener: (frame: Uint8Array) => void) { events.on('capture', listener);
 
  return () => { events.off('capture', listener); }; },
@@ -385,7 +399,13 @@ export function resolveAudioHost(setting: AudioHostSetting): ResolvedAudioHost {
 }
 
 const HelperEvent = Schema.Union([
-  Schema.Struct({ event: Schema.Literal('ready'), inputRate: Schema.optionalKey(Schema.Number), outputRate: Schema.optionalKey(Schema.Number) }),
+  Schema.Struct({
+    event: Schema.Literal('ready'),
+    inputRate: Schema.optionalKey(Schema.Number),
+    outputRate: Schema.optionalKey(Schema.Number),
+    captureRate: Schema.optionalKey(Schema.Number),
+    maxPlayoutMs: Schema.optionalKey(Schema.Number),
+  }),
   Schema.Struct({ event: Schema.Literal('error'), message: Schema.String }),
 ]);
 
@@ -400,20 +420,39 @@ export const HELPER_READY_TIMEOUT_MS = 5000;
 
 export const acquireHelperMedia = Effect.fn('acquireHelperMedia')(function*(options: {
   readonly path: string;
+  readonly captureRate?: number;
+  readonly maxPlayoutMs?: number;
   readonly readyTimeoutMs?: number;
 }) {
+  const startOptions: { path: string; captureRate: number; maxPlayoutMs?: number; readyTimeoutMs: number } = {
+    path: options.path,
+    captureRate: options.captureRate ?? SAMPLE_RATE,
+    readyTimeoutMs: options.readyTimeoutMs ?? HELPER_READY_TIMEOUT_MS,
+  };
+
+  if (options.maxPlayoutMs !== undefined) startOptions.maxPlayoutMs = options.maxPlayoutMs;
+
   const media = yield* Effect.acquireRelease(Effect.tryPromise({
-    try: () => startHelper(options.path, options.readyTimeoutMs ?? HELPER_READY_TIMEOUT_MS),
+    try: () => startHelper(startOptions),
     catch: error => error instanceof VoiceError ? error : new VoiceError({ code: 'media-missing', message: 'Voice audio helper could not start.' }),
   }), resource => Effect.promise(() => resource.close()));
 
   return media;
 });
 
-function startHelper(path: string, readyTimeoutMs: number): Promise<Media> {
+function startHelper(options: {
+  readonly path: string;
+  readonly captureRate: number;
+  readonly maxPlayoutMs?: number;
+  readonly readyTimeoutMs: number;
+}): Promise<Media> {
   return new Promise((resolve, reject) => {
     const events = new EventEmitter();
-    const child = spawn(path, ['--control-fd', '3'], { stdio: ['pipe', 'pipe', 'pipe', 'pipe'] });
+    const args = ['--control-fd', '3', '--capture-rate', String(options.captureRate)];
+
+    if (options.maxPlayoutMs !== undefined) args.push('--max-playout-ms', String(options.maxPlayoutMs));
+    const frameBytes = frameBytesForRate(options.captureRate);
+    const child = spawn(options.path, args, { stdio: ['pipe', 'pipe', 'pipe', 'pipe'] });
     let ready = false;
     let closed = false;
     let captureEnabled = true;
@@ -449,10 +488,11 @@ function startHelper(path: string, readyTimeoutMs: number): Promise<Media> {
       } else if (media) resolve(media);
     };
 
-    const timer = setTimeout(() => { if (!ready) settle(new VoiceError({ code: 'media-missing', message: 'Voice audio helper did not report ready.' })); }, readyTimeoutMs);
+    const timer = setTimeout(() => { if (!ready) settle(new VoiceError({ code: 'media-missing', message: 'Voice audio helper did not report ready.' })); }, options.readyTimeoutMs);
 
     const media: Media = {
       kind: 'helper',
+      captureSampleRate: options.captureRate,
       onCapture(listener) { events.on('capture', listener);
 
  return () => { events.off('capture', listener); }; },
@@ -512,9 +552,9 @@ function startHelper(path: string, readyTimeoutMs: number): Promise<Media> {
       if (closed || !captureEnabled) return;
       pending = Buffer.concat([pending, chunk]);
 
-      while (pending.length >= FRAME_BYTES) {
-        const frame = pending.subarray(0, FRAME_BYTES);
-        pending = pending.subarray(FRAME_BYTES);
+      while (pending.length >= frameBytes) {
+        const frame = pending.subarray(0, frameBytes);
+        pending = pending.subarray(frameBytes);
         events.emit('capture', frame);
       }
     });
@@ -558,8 +598,18 @@ export const acquireMedia = Effect.fn('acquireMedia')(function*(host: ResolvedAu
   readonly captureCommand?: readonly string[] | null;
   readonly playbackCommand?: readonly string[] | null;
   readonly playbackPaddingMs?: number;
+  readonly captureRate?: number;
+  readonly maxPlayoutMs?: number;
 }) {
-  if (host.kind === 'helper') return yield* acquireHelperMedia({ path: host.path });
+  if (host.kind === 'helper') {
+    const helperOptions: { path: string; captureRate?: number; maxPlayoutMs?: number } = { path: host.path };
+
+    if (options.captureRate !== undefined) helperOptions.captureRate = options.captureRate;
+
+    if (options.maxPlayoutMs !== undefined) helperOptions.maxPlayoutMs = options.maxPlayoutMs;
+
+    return yield* acquireHelperMedia(helperOptions);
+  }
 
   return yield* acquireSoxMedia(options);
 });

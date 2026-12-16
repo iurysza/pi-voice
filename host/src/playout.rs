@@ -35,10 +35,20 @@ pub struct Playout {
     feeder: Mutex<Feeder>,
     buffers: Arc<Buffers>,
     rate: u32,
+    max_playout_ms: Option<u32>,
 }
 
 impl Playout {
+    #[cfg(test)]
     pub fn new(buffers: Arc<Buffers>, output_rate: u32) -> Result<Self, String> {
+        Self::with_max_playout_ms(buffers, output_rate, None)
+    }
+
+    pub fn with_max_playout_ms(
+        buffers: Arc<Buffers>,
+        output_rate: u32,
+        max_playout_ms: Option<u32>,
+    ) -> Result<Self, String> {
         Ok(Self {
             feeder: Mutex::new(Feeder {
                 pending: VecDeque::new(),
@@ -51,6 +61,7 @@ impl Playout {
             }),
             buffers,
             rate: output_rate,
+            max_playout_ms,
         })
     }
 
@@ -58,11 +69,48 @@ impl Playout {
         self.feeder.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn queued_wire_bytes(&self) -> usize {
+        let queued_samples = u64::from(self.buffers.queued.load(Ordering::Acquire));
+        ((queued_samples * u64::from(WIRE_RATE) * 2) / u64::from(self.rate)) as usize
+    }
+
+    /// Bounds total buffered speaker lead (`feeder.pending` + `buffers.playback`) to `cap_ms`.
+    /// Drops oldest unplayed audio cleanly at frame/sample boundaries so Duplex 1 barge-in stays bounded.
+    fn trim_excess(&self, feeder: &mut Feeder, cap_ms: u32) {
+        let max_wire_bytes = ((u64::from(WIRE_RATE) * u64::from(cap_ms)) / 1000) as usize * 2;
+        if self.queued_wire_bytes() + feeder.pending.len() <= max_wire_bytes {
+            return;
+        }
+        // First drop oldest queued device frames cleanly at BLOCK boundaries.
+        while self.queued_wire_bytes() + feeder.pending.len() > max_wire_bytes {
+            match self.buffers.playback.pop() {
+                Some(frame) => self.buffers.release(frame.len),
+                None => break,
+            }
+        }
+        // If pending stdin bytes alone still exceed the cap, drop oldest pending samples at s16le boundaries.
+        let total = self.queued_wire_bytes() + feeder.pending.len();
+        if total > max_wire_bytes {
+            let partial = feeder.packer.discard();
+            self.buffers.release(partial);
+            feeder.stream.reset();
+            let excess = (self.queued_wire_bytes() + feeder.pending.len()).saturating_sub(max_wire_bytes);
+            let max_even = feeder.pending.len() & !1;
+            let drop_bytes = ((excess + 1) & !1).min(max_even);
+            if drop_bytes > 0 {
+                feeder.pending.drain(..drop_bytes);
+            }
+        }
+    }
+
     /// Called by the stdin reader with whatever arrived. Never blocks on the device.
     pub fn write(&self, bytes: &[u8]) {
         let mut feeder = self.lock();
         feeder.pending.extend(bytes);
         feeder.drained = false;
+        if let Some(cap_ms) = self.max_playout_ms {
+            self.trim_excess(&mut feeder, cap_ms);
+        }
     }
 
     pub fn end(&self) {
@@ -301,5 +349,66 @@ mod tests {
         feeder.join().unwrap();
         device.join().unwrap();
         assert!(idle_after < Duration::from_millis(100), "{idle_after:?}");
+    }
+
+    #[test]
+    fn max_playout_ms_bounds_pending_and_playback_and_keeps_newest_audio() {
+        let cap_ms = 250;
+        let buffers = Arc::new(Buffers::with_playback_ms(RATE, RATE, cap_ms));
+        let playout = Playout::with_max_playout_ms(buffers.clone(), RATE, Some(cap_ms)).unwrap();
+        let max_wire_bytes = (WIRE_RATE as usize * cap_ms as usize / 1000) * 2; // 12_000 B
+
+        // Write 1.5 s of distinguishable ramps: old audio (value 100) then recent audio (value 2000).
+        let old = vec![100i16; WIRE_RATE as usize]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect::<Vec<u8>>();
+        let recent = vec![2000i16; (WIRE_RATE as usize) / 4]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect::<Vec<u8>>();
+
+        playout.write(&old);
+        while playout.feed().unwrap() {}
+        // Device queue + pending must stay <= 250 ms.
+        {
+            let feeder = playout.lock();
+            assert!(
+                playout.queued_wire_bytes() + feeder.pending.len() <= max_wire_bytes,
+                "buffered {} > {}",
+                playout.queued_wire_bytes() + feeder.pending.len(),
+                max_wire_bytes
+            );
+        }
+
+        // Bursting 250 ms of fresh audio must drop the older queued audio so lead stays <= 250 ms.
+        playout.write(&recent);
+        {
+            let feeder = playout.lock();
+            assert!(
+                playout.queued_wire_bytes() + feeder.pending.len() <= max_wire_bytes,
+                "buffered after burst {} > {}",
+                playout.queued_wire_bytes() + feeder.pending.len(),
+                max_wire_bytes
+            );
+        }
+        while playout.feed().unwrap() {}
+        playout.end();
+        while playout.feed().unwrap() {}
+
+        let mut playback = Playback::default();
+        let mut played = Vec::new();
+        while let Some(sample) = playback.next(&buffers) {
+            played.push(sample);
+        }
+        // Total played samples at 48 kHz must be at most ~250 ms (12_000 samples + small resampler tail).
+        assert!(played.len() <= 13_000, "played {} samples (>250ms)", played.len());
+        // The tail should reflect the newest (2000/32768 ≈ 0.061) audio, not the stale (100/32768 ≈ 0.003).
+        let tail_avg: f32 = played[played.len().saturating_sub(500)..]
+            .iter()
+            .copied()
+            .sum::<f32>()
+            / 500.0;
+        assert!(tail_avg > 0.04, "expected newest audio in playout, got tail_avg={tail_avg}");
     }
 }

@@ -25,7 +25,7 @@ function prefs(patch: Partial<VoicePreferences> = {}): VoicePreferences {
     vadThreshold: 0.7,
     vadSilenceDurationMs: 700,
     interruptResponse: true,
-    halfDuplex: true,
+    echoGuard: 'auto',
     playbackPaddingMs: 150,
     showBackendMessages: false,
     showStatusLine: true,
@@ -184,21 +184,24 @@ test('cancelled base-prompt editor retains the existing prompt', async t => {
   assert.equal((await Effect.runPromise(loadSettings(file))).settings.liveInstructions, 'Original prompt');
 });
 
-test('echo guard toggle persists and is a session field', async t => {
+test('echo guard cycles auto -> on -> off, strips legacy halfDuplex, and is a session field', async t => {
   const file = scratch(t);
+  fs.writeFileSync(file, JSON.stringify({ halfDuplex: true }));
   const ui = uiWithKeys(['e', 'a']);
   const saved = await showVoiceSettings(ui, file);
   assert.deepEqual(saved, { saved: true, restart: false });
-  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).halfDuplex, false);
-  assert.equal((await Effect.runPromise(loadSettings(file))).settings.halfDuplex, false);
+  const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(raw.echoGuard, 'on');
+  assert.equal('halfDuplex' in raw, false);
+  assert.equal((await Effect.runPromise(loadSettings(file))).settings.echoGuard, 'on');
   assert.ok(ui.overlayFrames.some(frame => frame.join('\n').includes('Echo guard (half-duplex)')));
 
   fs.unlinkSync(file);
-  const liveUi = uiWithKeys(['e', 'a', 'r']);
+  const liveUi = uiWithKeys(['e', 'e', 'a', 'r']);
   const restarted = await showVoiceSettings(liveUi, file, { sessionLive: true });
   assert.deepEqual(restarted, { saved: true, restart: true });
   assert.ok(liveUi.overlayFrames.some(frame => frame.join('\n').includes('Restart Voice?')));
-  assert.equal((await Effect.runPromise(loadSettings(file))).settings.halfDuplex, false);
+  assert.equal((await Effect.runPromise(loadSettings(file))).settings.echoGuard, 'off');
   assert.equal(liveUi.notices.at(-1), 'Voice preferences saved. Restarting.');
 });
 
@@ -230,7 +233,7 @@ test('live session field changes confirm before save and can keep editing', asyn
   assert.equal(saved.notices.at(-1), 'Voice preferences saved. Restarting.');
 });
 
-test('model picker offers Gemini Live Duplex 1, Gemini Live 1, Gemini 4 Live, and Provider default', async t => {
+test('model picker offers Gemini Live Duplex 1, Gemini Live 1, and Provider default', async t => {
   const file = scratch(t);
   fs.writeFileSync(file, JSON.stringify({ provider: 'gemini' }));
   // [k] Model -> [b] Gemini Live 1 -> [a] Save

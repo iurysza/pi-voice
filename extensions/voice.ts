@@ -6,16 +6,17 @@ import { delegationContentForModel, displayedReply, displayedStreamingReply, par
 import { createFooterSlotRegistration } from '../src/footer-slot.ts';
 import { subscribeVoiceMenu } from '../src/menu-contribution.ts';
 import { voiceInstructions } from '../src/prompt.ts';
-import { sessionCarryover, withCarryover } from '../src/context-carryover.ts';
+import { sessionCarryoverMessages } from '../src/context-carryover.ts';
 import { showVoiceMenu } from '../src/voice-menu.ts';
 import { showVoiceSettings } from '../src/voice-settings-panel.ts';
 import { loadSettings, readMuteShortcutSync, resolveSession, saveVoiceModel, saveVoiceProvider, type VoiceSettings } from '../src/settings.ts';
 import { GEMINI_MODELS, OPENAI_MODELS, PROVIDER_PROFILES, isProvider, providerKey, type Provider } from '../src/providers.ts';
-import { acquireGeminiTransport } from '../src/gemini-transport.ts';
+import { acquireGeminiLiveSession } from '../src/gemini-live.ts';
+import { acquireOpenAiLiveSession } from '../src/openai-live.ts';
 import { stripModelFor } from '../src/strip-model.ts';
 import { stripWidget, type VoiceStripModel } from '../src/voice-strip.ts';
 import { acquireFakeMedia, acquireMedia, resolveAudioHost, type Media } from '../src/media.ts';
-import { acquireFakeTransport, acquireWebsocketTransport, type CreateSocket, type Transport } from '../src/transport.ts';
+import { acquireFakeVoiceSession, capabilitiesFor, type CreateSocket, type VoiceSession } from '../src/voice-session.ts';
 import { NativeRuntime } from '../src/native-runtime.ts';
 import { VoiceLoop, type Host } from '../src/session.ts';
 import { extractLastAssistantMessage, extractSpeakableAssistant } from '../src/text.ts';
@@ -23,7 +24,7 @@ import { BACKEND_ENTRY_TYPE, renderBackend, renderDelegation, sanitizeInline } f
 
 export interface VoiceDependencies {
   readonly media?: Media;
-  readonly transport?: Transport;
+  readonly session?: VoiceSession;
   readonly createSocket?: CreateSocket;
   readonly apiKey?: Redacted.Redacted<string>;
   readonly settings?: VoiceSettings;
@@ -31,7 +32,7 @@ export interface VoiceDependencies {
   readonly fake?: boolean;
 }
 
-class VoiceResources extends Context.Service<VoiceResources, { media: Media; transport: Transport; loop: VoiceLoop }>()('pi-voice/VoiceResources') {}
+class VoiceResources extends Context.Service<VoiceResources, { media: Media; session: VoiceSession; loop: VoiceLoop }>()('pi-voice/VoiceResources') {}
 
 function envKey(provider: Provider): Redacted.Redacted<string> | undefined {
   const value = providerKey(provider);
@@ -263,21 +264,28 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
     if (token !== startToken) return;
 
     const loaded = dependencies.settings
-      ? { path: 'injected', loaded: true, halfDuplexExplicit: false, settings: dependencies.settings, diagnostics: [] }
+      ? { path: 'injected', loaded: true, settings: dependencies.settings, diagnostics: [] }
       : await Effect.runPromise(loadSettings(dependencies.settingsPath));
 
     for (const diagnostic of loaded.diagnostics) ctx.ui.notify(diagnostic, 'warning');
     const settings = loaded.settings;
     applyRuntimeSettings(settings);
-    // Read the branch at each start so a restart or retry carries the latest turns.
-    const instructions = withCarryover(voiceInstructions(settings.voiceInstructions, settings.liveInstructions), sessionCarryover(ctx));
-    const fake = dependencies.fake === true || process.env.PI_VOICE_TRANSPORT === 'fake' || Boolean(dependencies.media && dependencies.transport);
-    const session = resolveSession(settings, providerOverride ?? lastProvider);
+    const fake = dependencies.fake === true || process.env.PI_VOICE_TRANSPORT === 'fake' || Boolean(dependencies.media && dependencies.session);
+    const resolved = resolveSession(settings, providerOverride ?? lastProvider);
     lastProvider = providerOverride ?? lastProvider;
 
-    for (const note of session.notes) ctx.ui.notify(note, 'warning');
-    const apiKey = dependencies.apiKey ?? envKey(session.provider);
-    activeSession = { provider: session.provider, model: session.model };
+    for (const note of resolved.notes) ctx.ui.notify(note, 'warning');
+    const capabilities = dependencies.session?.capabilities ?? capabilitiesFor(resolved.provider, resolved.model);
+
+    const instructions = voiceInstructions(settings.voiceInstructions, settings.liveInstructions, {
+      enabled: capabilities.fullDuplex,
+      style: settings.duplexStyle,
+    });
+
+    // Read the branch at each start so a restart or retry carries the latest turns.
+    const carryover = sessionCarryoverMessages(ctx);
+    const apiKey = dependencies.apiKey ?? envKey(resolved.provider);
+    activeSession = { provider: resolved.provider, model: resolved.model };
     const host = hostFor(ctx, pi, publishStatus, () => activeSession);
     host.endSession = () => { void closeVoice(); };
 
@@ -285,7 +293,7 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
       if (startupRetryUsed) return;
       startupRetryUsed = true;
       void closeVoice().then(() => {
-        if (currentCtx) return startVoice(currentCtx, 'toggle', session.provider);
+        if (currentCtx) return startVoice(currentCtx, 'toggle', resolved.provider);
       });
     };
 
@@ -293,26 +301,48 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
     const agentTurnRunning = !ctx.isIdle() || ctx.hasPendingMessages();
 
     const active = new NativeRuntime(Layer.effect(VoiceResources, Effect.gen(function* () {
-      const media = dependencies.media ?? (fake ? yield* acquireFakeMedia() : yield* acquireMedia(audioHost, { captureCommand: settings.captureCommand, playbackCommand: settings.playbackCommand, playbackPaddingMs: settings.playbackPaddingMs }));
+      const media = dependencies.media ?? (fake
+        ? yield* acquireFakeMedia(capabilities.captureSampleRate)
+        : yield* acquireMedia(audioHost, {
+          captureCommand: settings.captureCommand,
+          playbackCommand: settings.playbackCommand,
+          playbackPaddingMs: settings.playbackPaddingMs,
+          captureRate: capabilities.captureSampleRate,
+          maxPlayoutMs: capabilities.maxPlayoutMs,
+        }));
 
-      const websocketOptions: Parameters<typeof acquireWebsocketTransport>[0] = {
+      const commonOptions = {
         apiKey: apiKey ?? Redacted.make(''),
-        model: session.model,
-        voice: session.voice,
+        model: resolved.model,
+        voice: resolved.voice,
         instructions,
-        wsUrl: session.wsUrl,
+        wsUrl: resolved.wsUrl,
         turnDetection: settings,
       };
 
-      if (dependencies.createSocket) Object.assign(websocketOptions, { createSocket: dependencies.createSocket });
+      const geminiOptions: Parameters<typeof acquireGeminiLiveSession>[0] = {
+        ...commonOptions,
+        thinkingLevel: settings.thinkingLevel,
+        googleSearch: settings.googleSearch,
+        inputSampleRate: media.captureSampleRate,
+      };
 
-      const live = session.provider === 'gemini' ? acquireGeminiTransport(websocketOptions) : acquireWebsocketTransport(websocketOptions);
-      const transport = dependencies.transport ?? (fake ? yield* acquireFakeTransport() : yield* live);
+      const openAiOptions: Parameters<typeof acquireOpenAiLiveSession>[0] = { ...commonOptions };
 
-      const next = new VoiceLoop(media, transport, host, initialState(), settings.interruptResponse, {
-        halfDuplex: settings.halfDuplex,
+      if (dependencies.createSocket) {
+        Object.assign(geminiOptions, { createSocket: dependencies.createSocket });
+        Object.assign(openAiOptions, { createSocket: dependencies.createSocket });
+      }
+
+      const liveSession = resolved.provider === 'gemini'
+        ? acquireGeminiLiveSession(geminiOptions)
+        : acquireOpenAiLiveSession(openAiOptions);
+
+      const voiceSession = dependencies.session ?? (fake ? yield* acquireFakeVoiceSession(capabilities) : yield* liveSession);
+
+      const next = new VoiceLoop(media, voiceSession, host, initialState(), settings.interruptResponse, {
+        mode: settings.echoGuard,
         tailMs: echoTailMs(settings.playbackPaddingMs),
-        halfDuplexExplicit: loaded.halfDuplexExplicit,
       }, !fake && audioHost.kind === 'helper');
 
       yield* Effect.acquireRelease(Effect.sync(() => {
@@ -322,9 +352,18 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
 
         return next;
       }), resource => Effect.sync(() => resource.detach()));
-      yield* Effect.promise(() => transport.start({ instructions, voice: session.voice, model: session.model }));
 
-      return VoiceResources.of({ media, transport, loop: next });
+      const startOptions: {
+        instructions: string;
+        voice: string;
+        model: string;
+        carryover?: typeof carryover;
+      } = { instructions, voice: resolved.voice, model: resolved.model };
+
+      if (carryover.length > 0) startOptions.carryover = carryover;
+      yield* Effect.promise(() => voiceSession.start(startOptions));
+
+      return VoiceResources.of({ media, session: voiceSession, loop: next });
     })));
 
     lifetime = active;

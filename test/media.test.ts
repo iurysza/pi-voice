@@ -2,11 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { Effect } from 'effect';
-import { commandSampleRate, defaultCaptureCommand, defaultPlaybackCommand, createFakeMedia, acquireSoxMedia, type SoxProcess, type Media, SAMPLE_RATE, resolveCommandBinary } from '../src/media.ts';
+import { commandSampleRate, defaultCaptureCommand, defaultPlaybackCommand, createFakeMedia, acquireSoxMedia, frameBytesForRate, FRAME_BYTES, CAPTURE_FRAME_MS, type SoxProcess, type Media, SAMPLE_RATE, resolveCommandBinary } from '../src/media.ts';
 
-test('sox defaults stay locked to 24 kHz pcm16 framing', () => {
+test('sox defaults and 40 ms capture frame sizing support 16 kHz and 24 kHz', () => {
   assert.equal(SAMPLE_RATE, 24000);
+  assert.equal(CAPTURE_FRAME_MS, 40);
+  assert.equal(FRAME_BYTES, 1920);
+  assert.equal(frameBytesForRate(16000), 1280);
+  assert.equal(frameBytesForRate(24000), 1920);
   assert.deepEqual(defaultCaptureCommand(), ['rec', '-q', '-t', 'raw', '-r', '24000', '-e', 'signed', '-b', '16', '-c', '1', '-']);
+  assert.deepEqual(defaultCaptureCommand(16000), ['rec', '-q', '-t', 'raw', '-r', '16000', '-e', 'signed', '-b', '16', '-c', '1', '-']);
   assert.deepEqual(defaultPlaybackCommand(48000), ['play', '-q', '--buffer', '2048', '-t', 'raw', '-r', '48000', '-e', 'signed', '-b', '16', '-c', '1', '-']);
   assert.equal(resolveCommandBinary('definitely-not-a-sox-binary'), undefined);
   assert.equal(commandSampleRate(defaultCaptureCommand()), '24000');

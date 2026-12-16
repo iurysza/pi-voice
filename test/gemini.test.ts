@@ -2,44 +2,35 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Redacted } from 'effect';
 import {
+  DUPLEX_KEEPALIVE_BYTES,
+  DUPLEX_KEEPALIVE_IDLE_MS,
+  DUPLEX_KEEPALIVE_INTERVAL_MS,
   DUPLEX_SILENCE_HANG_CHUNKS,
-  Downsampler,
-  GEMINI_INTERACTIONS_SILENCE_BYTES,
-  GeminiDecoder,
-  GeminiInteractionsDecoder,
+  DuplexAudioPacer,
+  GeminiLiveDecoder,
+  createGeminiLiveSession,
   geminiCloseMessage,
   geminiInteractionsCreate,
-  geminiInteractionsToolResponse,
-  geminiModelName,
-  geminiSetup,
-  geminiToolResponse,
-} from '../src/gemini.ts';
-import { createGeminiTransport } from '../src/gemini-transport.ts';
-import { DELEGATE_TOOL_NAME, type Inbound } from '../src/protocol.ts';
+  geminiInteractionsToolResult,
+} from '../src/gemini-live.ts';
 import {
-  GEMINI_BIDI_WS_URL,
   GEMINI_INTERACTIONS_WS_URL,
   GEMINI_MODELS,
   PROVIDER_PROFILES,
   defaultProvider,
-  geminiProtocol,
   modelFor,
   providerWsUrl,
   voiceFor,
 } from '../src/providers.ts';
-import { resolveSession, DEFAULT_SETTINGS } from '../src/settings.ts';
-import type { HeaderSocket } from '../src/transport.ts';
-
-type Setup = {
-  setup: {
-    model: string;
-    generationConfig: { responseModalities: string[]; speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: string } } } };
-    tools: { functionDeclarations: { name: string; behavior?: string }[] }[];
-    inputAudioTranscription?: object;
-    outputAudioTranscription?: object;
-    realtimeInputConfig?: object;
-  };
-};
+import { duplexStyleBlock, voiceInstructions } from '../src/prompt.ts';
+import { DEFAULT_SETTINGS, resolveSession } from '../src/settings.ts';
+import {
+  DELEGATE_TOOL_NAME,
+  capabilitiesFor,
+  type HeaderSocket,
+  type PacerClock,
+  type VoiceSessionEvent,
+} from '../src/voice-session.ts';
 
 function pcm(samples: number[]): Uint8Array {
   const bytes = Buffer.alloc(samples.length * 2);
@@ -48,109 +39,49 @@ function pcm(samples: number[]): Uint8Array {
   return bytes;
 }
 
-test('provider defaults: auto prefers Gemini only when its key is set', () => {
-  assert.equal(defaultProvider({}), 'openai');
-  assert.equal(defaultProvider({ OPENAI_API_KEY: 'x' }), 'openai');
-  assert.equal(defaultProvider({ GEMINI_API_KEY: 'x' }), 'gemini');
-  assert.equal(defaultProvider({ GOOGLE_API_KEY: 'x' }), 'gemini');
-  assert.equal(PROVIDER_PROFILES.openai.defaultModel, 'gpt-realtime-2.1');
-  assert.equal(PROVIDER_PROFILES.gemini.defaultModel, 'gemini-live-duplex-1');
-  assert.deepEqual(GEMINI_MODELS.map(preset => preset.id), ['gemini-live-duplex-1', 'gemini-live-1', 'gemini-4-live']);
-});
+function fakeClock() {
+  let now = 1_000;
+  let callback: (() => void) | undefined;
+  let intervalMs = 0;
 
-test('voices map across providers and unknown voices fall back to the default', () => {
-  assert.deepEqual(voiceFor('gemini', 'Puck'), { voice: 'Puck', mapped: 'same' });
-  assert.deepEqual(voiceFor('gemini', 'Fola'), { voice: 'Fola', mapped: 'same' });
-  assert.equal(voiceFor('gemini', 'cedar').voice, 'Charon');
-  assert.equal(voiceFor('gemini', 'cedar').mapped, 'foreign');
-  assert.equal(voiceFor('openai', 'Aoede').voice, 'marin');
-  assert.equal(voiceFor('openai', 'nope').voice, 'marin');
-  assert.equal(voiceFor('gemini', '').voice, 'Aoede');
-});
+  const clock: PacerClock = {
+    now: () => now,
+    setInterval: (cb, ms) => {
+      callback = cb;
+      intervalMs = ms;
 
-test('models: OpenAI accepts mini and custom ids, Gemini routes Duplex 1 to Interactions and Live 1 / 4 Live to Bidi', () => {
-  assert.equal(modelFor('openai', 'gpt-realtime-2.1-mini').model, 'gpt-realtime-2.1-mini');
-  assert.equal(modelFor('openai', 'my-custom-realtime').model, 'my-custom-realtime');
-  assert.deepEqual(modelFor('openai', 'gemini-live-duplex-1'), { model: 'gpt-realtime-2.1', foreign: true });
-  assert.deepEqual(modelFor('gemini', 'gpt-realtime-2.1'), { model: 'gemini-live-duplex-1', foreign: true });
-  assert.equal(modelFor('gemini', undefined).model, 'gemini-live-duplex-1');
-  assert.equal(modelFor('gemini', 'gemini-live-1').model, 'gemini-live-1');
-  assert.equal(modelFor('gemini', 'gemini-4-live').model, 'gemini-4-live');
-  assert.equal(geminiProtocol('gemini-live-duplex-1'), 'interactions');
-  assert.equal(geminiProtocol('gemini-live-1'), 'bidi');
-  assert.equal(geminiProtocol('gemini-4-live'), 'bidi');
-  assert.equal(geminiProtocol('gemini-live-1', GEMINI_INTERACTIONS_WS_URL), 'interactions');
-  assert.equal(providerWsUrl('gemini', 'gemini-live-duplex-1'), GEMINI_INTERACTIONS_WS_URL);
-  assert.equal(providerWsUrl('gemini', 'gemini-live-1'), GEMINI_BIDI_WS_URL);
-  assert.equal(providerWsUrl('gemini', 'gemini-4-live'), GEMINI_BIDI_WS_URL);
-});
+      return 1;
+    },
+    clearInterval: () => {
+      callback = undefined;
+    },
+  };
 
-test('resolveSession honours the override, routes Gemini endpoints by model, and reports fallbacks', () => {
-  const settings = { ...DEFAULT_SETTINGS, provider: 'openai' as const, voice: 'cedar', model: 'gpt-realtime-2.1-mini' };
-  const openai = resolveSession(settings, undefined, {});
-  assert.deepEqual([openai.provider, openai.model, openai.voice], ['openai', 'gpt-realtime-2.1-mini', 'cedar']);
-  assert.equal(openai.wsUrl, 'wss://api.openai.com/v1/realtime');
-  const gemini = resolveSession(settings, 'gemini', {});
-  assert.deepEqual([gemini.provider, gemini.model, gemini.voice], ['gemini', 'gemini-live-duplex-1', 'Charon']);
-  assert.equal(gemini.wsUrl, GEMINI_INTERACTIONS_WS_URL);
-  assert.doesNotMatch(gemini.wsUrl, /key=/);
-  assert.ok(gemini.notes.length > 0);
-  const live1 = resolveSession({ ...DEFAULT_SETTINGS, provider: 'gemini', model: 'gemini-live-1', voice: 'Aoede' }, undefined, {});
-  assert.deepEqual([live1.provider, live1.model, live1.wsUrl], ['gemini', 'gemini-live-1', GEMINI_BIDI_WS_URL]);
-  const live4 = resolveSession({ ...DEFAULT_SETTINGS, provider: 'gemini', model: 'gemini-4-live', voice: 'Aoede' }, undefined, {});
-  assert.deepEqual([live4.provider, live4.model, live4.wsUrl], ['gemini', 'gemini-4-live', GEMINI_BIDI_WS_URL]);
-});
+  return {
+    clock,
+    advance(ms: number) {
+      const target = now + ms;
 
-test('Gemini setup declares a non-blocking delegate tool, voice and transcription', () => {
-  const setup = geminiSetup({ model: 'gemini-4-live', voice: 'Kore', instructions: 'be brief' }) as Setup;
-  assert.equal(setup.setup.model, 'models/gemini-4-live');
-  assert.equal(geminiModelName('models/x'), 'models/x');
-  assert.deepEqual(setup.setup.generationConfig.responseModalities, ['AUDIO']);
-  assert.equal(setup.setup.generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName, 'Kore');
-  const tool = setup.setup.tools[0]?.functionDeclarations[0];
-  assert.equal(tool?.name, DELEGATE_TOOL_NAME);
-  assert.equal(tool?.behavior, 'NON_BLOCKING');
-  assert.ok(setup.setup.inputAudioTranscription);
-  assert.ok(setup.setup.outputAudioTranscription);
-  assert.equal(JSON.stringify(setup).includes('explicitVadSignal'), false);
-  assert.deepEqual(geminiToolResponse({ callId: 'c1', output: 'done' }), {
-    toolResponse: { functionResponses: [{ id: 'c1', name: DELEGATE_TOOL_NAME, response: { status: 'ok', retryable: false, result: '[BACKEND] done' } }] },
-  });
-});
+      if (!callback || intervalMs <= 0) {
+        now = target;
 
-test('Downsampler turns 24 kHz into 16 kHz and keeps phase across frames', () => {
-  const down = new Downsampler(24_000, 16_000);
-  const total = [480, 480, 480].reduce((sum, frame) => sum + down.push(pcm(Array.from({ length: frame }, () => 1000))).byteLength / 2, 0);
-  assert.ok(Math.abs(total - 960) <= 1, `got ${total} samples`);
-  const ramp = new Downsampler(24_000, 16_000).push(pcm([0, 300, 600, 900, 1200, 1500]));
-  const bytes = Buffer.from(ramp);
-  assert.deepEqual(Array.from({ length: bytes.byteLength / 2 }, (_, index) => bytes.readInt16LE(index * 2)), [0, 450, 900, 1350]);
-});
+        return;
+      }
 
-test('GeminiDecoder maps server content, barge-in, transcripts and tool calls', () => {
-  const decoder = new GeminiDecoder();
-  const decode = (message: Readonly<Record<string, unknown>>): Inbound[] => decoder.decode(JSON.stringify(message));
+      while (now + intervalMs <= target) {
+        now += intervalMs;
+        callback();
+      }
 
-  assert.deepEqual(decode({ setupComplete: {} }), [{ type: 'session_ready', sessionId: '' }]);
-  assert.deepEqual(decode({ serverContent: { inputTranscription: { text: 'fix ' } } }), [{ type: 'input_transcript_delta', delta: 'fix ' }]);
-  assert.deepEqual(decode({ serverContent: { inputTranscription: { text: 'tests' } } }).at(-1), { type: 'input_transcript_delta', delta: 'tests' });
-  const reply = decode({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: 'AAAA' } }] } } });
-  assert.deepEqual(reply, [{ type: 'input_transcript_done', text: 'fix tests' }, { type: 'audio_out', audio: 'AAAA', sampleRate: 24000 }]);
-  decode({ serverContent: { outputTranscription: { text: 'On it.' } } });
-  assert.deepEqual(decode({ serverContent: { turnComplete: true } }), [{ type: 'output_transcript_done', text: 'On it.' }, { type: 'audio_done' }]);
-  assert.deepEqual(decode({ serverContent: { interrupted: true } }), [{ type: 'interrupted' }]);
-  assert.deepEqual(decode({ toolCall: { functionCalls: [{ id: 't1', name: DELEGATE_TOOL_NAME, args: { summary: 'tests', request: 'Run the tests' } }] } }), [
-    { type: 'handoff', callId: 't1', request: 'Run the tests', summary: 'tests' },
-  ]);
-  assert.deepEqual(decode({ toolCall: { functionCalls: [{ id: 't2', name: 'other', args: {} }] } }), []);
-  assert.deepEqual(decoder.decode('not json'), []);
-});
-
-test('Gemini close frames become actionable messages without leaking secrets', () => {
-  assert.match(geminiCloseMessage(1008, 'API key not valid') ?? '', /rejected GEMINI_API_KEY/);
-  assert.match(geminiCloseMessage(1007, 'Unknown name') ?? '', /refused the voice session setup/);
-  assert.equal(geminiCloseMessage(1000, ''), undefined);
-});
+      now = target;
+    },
+    setNow(value: number) { now = value; },
+    stepTick() {
+      now += intervalMs;
+      callback?.();
+    },
+  };
+}
 
 function fakeSocket() {
   const sent: string[] = [];
@@ -163,77 +94,94 @@ function fakeSocket() {
     on(event, listener) { listeners.set(event, listener); },
   };
 
-  return { socket, sent, fire: (event: string, value?: unknown, extra?: unknown) => listeners.get(event)?.(value, extra), isClosed: () => closed };
+  return {
+    socket,
+    sent,
+    fire: (event: string, value?: unknown, extra?: unknown) => listeners.get(event)?.(value, extra),
+    isClosed: () => closed,
+  };
 }
 
-test('Gemini transport: header auth, setup first, buffered audio flushes after setupComplete', async () => {
-  const fake = fakeSocket();
-  let url = '';
-  let headers: Readonly<Record<string, string>> = {};
-
-  const transport = createGeminiTransport({
-    apiKey: Redacted.make('test-key'),
-    model: 'gemini-live-1',
-    voice: 'Aoede',
-    instructions: 'hi',
-    wsUrl: GEMINI_BIDI_WS_URL,
-    createSocket: (target, options) => { url = target; headers = options.headers;
-
- return fake.socket; },
-  });
-
-  const events: Inbound[] = [];
-  transport.onEvent(event => events.push(event));
-
-  assert.equal(url.includes('test-key'), false);
-  assert.equal(headers['x-goog-api-key'], 'test-key');
-  await transport.start({ instructions: 'hi', voice: 'Aoede', model: 'gemini-live-1' });
-  transport.appendAudio(pcm(Array.from({ length: 480 }, () => 10)));
-  assert.equal(fake.sent.length, 0);
-  fake.fire('open');
-  assert.equal(fake.sent.length, 1);
-  assert.equal(JSON.parse(fake.sent[0] ?? '{}').setup?.model, 'models/gemini-live-1');
-  fake.fire('message', JSON.stringify({ setupComplete: {} }));
-  assert.equal(fake.sent.length, 2);
-  const audio = JSON.parse(fake.sent[1] ?? '{}') as { realtimeInput: { audio: { mimeType: string; data: string } } };
-  assert.equal(audio.realtimeInput.audio.mimeType, 'audio/pcm;rate=16000');
-  assert.equal(Buffer.from(audio.realtimeInput.audio.data, 'base64').byteLength, 320 * 2);
-  transport.completeHandoff({ callId: 't1', output: 'done' });
-  assert.ok(JSON.parse(fake.sent[2] ?? '{}').toolResponse);
-  assert.equal(events[0]?.type, 'session_ready');
-  await transport.close();
-  assert.equal(fake.isClosed(), true);
+test('provider defaults: auto prefers Gemini when its key is set and both Gemini models use Live Interactions', () => {
+  assert.equal(defaultProvider({}), 'openai');
+  assert.equal(defaultProvider({ OPENAI_API_KEY: 'x' }), 'openai');
+  assert.equal(defaultProvider({ GEMINI_API_KEY: 'x' }), 'gemini');
+  assert.equal(defaultProvider({ GOOGLE_API_KEY: 'x' }), 'gemini');
+  assert.equal(PROVIDER_PROFILES.openai.defaultModel, 'gpt-realtime-2.1');
+  assert.equal(PROVIDER_PROFILES.gemini.defaultModel, 'gemini-live-duplex-1');
+  assert.deepEqual(GEMINI_MODELS.map(preset => preset.id), ['gemini-live-duplex-1', 'gemini-live-1']);
+  assert.equal(providerWsUrl('gemini', 'gemini-live-duplex-1'), GEMINI_INTERACTIONS_WS_URL);
+  assert.equal(providerWsUrl('gemini', 'gemini-live-1'), GEMINI_INTERACTIONS_WS_URL);
 });
 
-test('Gemini transport: a refused setup surfaces a fatal error before ready', async () => {
-  const fake = fakeSocket();
-
-  const transport = createGeminiTransport({
-    apiKey: Redacted.make('bad'),
-    model: 'gemini-live-1',
-    voice: 'Aoede',
-    instructions: 'hi',
-    wsUrl: GEMINI_BIDI_WS_URL,
-    createSocket: () => fake.socket,
+test('capabilitiesFor declares real capabilities per provider and model', () => {
+  assert.deepEqual(capabilitiesFor('gemini', 'gemini-live-duplex-1'), {
+    fullDuplex: true,
+    midSessionText: false,
+    serverInterrupts: false,
+    customVad: false,
+    reconnectable: true,
+    usageTracking: true,
+    captureSampleRate: 16_000,
+    maxPlayoutMs: 250,
   });
 
-  const events: Inbound[] = [];
-  transport.onEvent(event => events.push(event));
-  fake.fire('close', 1008, Buffer.from('API key not valid'));
-  const error = events.find(event => event.type === 'error');
-  assert.ok(error && error.type === 'error' && error.fatal);
-  assert.match(error.type === 'error' ? error.message : '', /GEMINI_API_KEY/);
-  assert.equal(JSON.stringify(events).includes('bad'), false);
-  await transport.close();
+  assert.deepEqual(capabilitiesFor('gemini', 'gemini-live-1'), {
+    fullDuplex: false,
+    midSessionText: true,
+    serverInterrupts: true,
+    customVad: true,
+    reconnectable: true,
+    usageTracking: true,
+    captureSampleRate: 16_000,
+    maxPlayoutMs: 500,
+  });
+
+  assert.deepEqual(capabilitiesFor('openai', 'gpt-realtime-2.1'), {
+    fullDuplex: false,
+    midSessionText: true,
+    serverInterrupts: true,
+    customVad: true,
+    reconnectable: false,
+    usageTracking: false,
+    captureSampleRate: 24_000,
+    maxPlayoutMs: 500,
+  });
 });
 
-test('Gemini Live Interactions setup: Duplex 1 omits VAD knobs and uses low thinking, Live 1 includes VAD knobs and minimal thinking', () => {
-  const duplex = geminiInteractionsCreate({ model: 'models/gemini-live-duplex-1', voice: 'Aoede', instructions: 'be brief' }) as {
+test('voices map across providers and legacy gemini-4-live migrates cleanly to gemini-live-1', () => {
+  assert.deepEqual(voiceFor('gemini', 'Puck'), { voice: 'Puck', mapped: 'same' });
+  assert.deepEqual(voiceFor('gemini', 'Fola'), { voice: 'Fola', mapped: 'same' });
+  assert.equal(voiceFor('gemini', 'cedar').voice, 'Charon');
+  assert.equal(voiceFor('openai', 'Aoede').voice, 'marin');
+  assert.equal(voiceFor('gemini', '').voice, 'Aoede');
+
+  assert.deepEqual(modelFor('gemini', 'gemini-4-live'), { model: 'gemini-live-1', foreign: false, migratedFrom: 'gemini-4-live' });
+  const migrated = resolveSession({ ...DEFAULT_SETTINGS, provider: 'gemini', model: 'gemini-4-live', voice: 'Aoede' }, undefined, {});
+  assert.equal(migrated.model, 'gemini-live-1');
+  assert.equal(migrated.wsUrl, GEMINI_INTERACTIONS_WS_URL);
+  assert.ok(migrated.notes.some(note => /retired/i.test(note)));
+});
+
+test('geminiInteractionsCreate configures Duplex 1 and Live 1 with thinking_level, google_search, and silent carryover', () => {
+  const duplex = geminiInteractionsCreate({
+    model: 'models/gemini-live-duplex-1',
+    voice: 'Aoede',
+    instructions: 'be brief',
+    thinkingLevel: 'medium',
+    googleSearch: true,
+    carryover: [
+      { role: 'user', text: 'Working on parser.ts' },
+      { role: 'assistant', text: 'Noted parser.ts' },
+    ],
+  }) as {
     event_type: string;
     model: string;
     store: boolean;
     system_instruction: string;
-    tools: { type: string; name: string }[];
+    input?: { type: string; text: string }[];
+    input_mode?: string;
+    tools: { type: string; name?: string }[];
     generation_config: { thinking_level: string; speech_config: { voice: string }[]; audio_config: Record<string, unknown> };
   };
 
@@ -241,130 +189,242 @@ test('Gemini Live Interactions setup: Duplex 1 omits VAD knobs and uses low thin
   assert.equal(duplex.model, 'gemini-live-duplex-1');
   assert.equal(duplex.store, false);
   assert.equal(duplex.system_instruction, 'be brief');
+  assert.equal(duplex.input_mode, 'silent');
+  assert.equal(duplex.input?.[0]?.type, 'text');
+  assert.match(duplex.input?.[0]?.text ?? '', /Working on parser\.ts/);
   assert.equal(duplex.tools[0]?.type, 'function');
   assert.equal(duplex.tools[0]?.name, DELEGATE_TOOL_NAME);
-  assert.equal(duplex.generation_config.thinking_level, 'low');
+  assert.equal(duplex.tools[1]?.type, 'google_search');
+  assert.equal(duplex.generation_config.thinking_level, 'medium');
   assert.deepEqual(duplex.generation_config.speech_config, [{ voice: 'Aoede' }]);
   assert.deepEqual(duplex.generation_config.audio_config, { input_stream: 'audio/pcm;rate=16000' });
 
-  const live1 = geminiInteractionsCreate({ model: 'gemini-live-1', voice: 'Puck', instructions: 'be brief' }) as {
+  const live1 = geminiInteractionsCreate({ model: 'gemini-live-1', voice: 'Puck', instructions: 'be brief', thinkingLevel: 'low' }) as {
+    tools: { type: string }[];
+    input?: unknown;
     generation_config: { thinking_level: string; audio_config: Record<string, unknown> };
   };
 
-  assert.equal(live1.generation_config.thinking_level, 'minimal');
+  assert.equal(live1.input, undefined);
+  assert.equal(live1.tools.length, 1);
+  assert.equal(live1.generation_config.thinking_level, 'low');
   assert.equal(live1.generation_config.audio_config.vad_mode, 'auto');
-  assert.deepEqual(geminiInteractionsToolResponse({ callId: 'c1', output: 'done' }), {
+
+  assert.deepEqual(geminiInteractionsToolResult('c1', DELEGATE_TOOL_NAME, { status: 'ok', result: 'done' }), {
     event_type: 'function_result',
     call_id: 'c1',
     name: DELEGATE_TOOL_NAME,
     is_error: false,
-    result: { status: 'ok', retryable: false, result: '[BACKEND] done' },
+    result: { status: 'ok', result: 'done' },
   });
 });
 
-test('GeminiInteractionsDecoder maps overlapping transcripts, tool calls, errors, and Duplex 1 silence gating', () => {
-  const decoder = new GeminiInteractionsDecoder({ gateSilence: true });
-  const decode = (message: Readonly<Record<string, unknown>>): Inbound[] => decoder.decode(JSON.stringify(message));
+test('Duplex style presets append Backchannel and Interruption blocks only when full-duplex is enabled', () => {
+  const full = voiceInstructions('', '', { enabled: true, style: 'sparring' });
+  assert.match(full, /Backchannel:/);
+  assert.match(full, /Interruption:/);
+  assert.ok(full.includes(duplexStyleBlock('sparring')));
 
-  assert.deepEqual(decode({ event_type: 'interaction.created', interaction_id: 'i1' }), [{ type: 'session_ready', sessionId: 'i1' }]);
+  const turnBased = voiceInstructions('', '', { enabled: false, style: 'sparring' });
+  assert.equal(turnBased.includes('Backchannel:'), false);
+});
+
+test('DuplexAudioPacer injects ZERO silence during continuous 40 ms speech and emits keepalive only when muted or idle >= 120 ms', () => {
+  const timer = fakeClock();
+  const emitted: Array<{ bytes: number; isKeepalive: boolean }> = [];
+
+  const pacer = new DuplexAudioPacer({
+    onFrame: (frame, isKeepalive) => emitted.push({ bytes: frame.byteLength, isKeepalive }),
+    intervalMs: DUPLEX_KEEPALIVE_INTERVAL_MS,
+    idleThresholdMs: DUPLEX_KEEPALIVE_IDLE_MS,
+    clock: timer.clock,
+  });
+
+  pacer.start();
+  const speechFrame = Buffer.alloc(DUPLEX_KEEPALIVE_BYTES, 42);
+
+  // Stream 10 consecutive 40 ms speech frames (400 ms total). Zero keepalives may fire.
+  for (let i = 0; i < 10; i += 1) {
+    pacer.sendLive(speechFrame);
+    timer.stepTick();
+  }
+
+  assert.equal(emitted.length, 10);
+  assert.equal(emitted.filter(item => item.isKeepalive).length, 0);
+
+  // Stop speaking: ticks at +40 ms and +80 ms are still < 120 ms (no keepalive).
+  timer.stepTick(); // +80 ms since last live frame (was +40 already) -> 80 ms < 120 ms
+  assert.equal(emitted.filter(item => item.isKeepalive).length, 0);
+
+  // At +120 ms idle, keepalive fires with 40 ms (1280 B) of zero-PCM!
+  timer.stepTick();
+  assert.equal(emitted.filter(item => item.isKeepalive).length, 1);
+  assert.equal(emitted.at(-1)?.bytes, DUPLEX_KEEPALIVE_BYTES);
+
+  // Resume live speech -> keepalive stops again.
+  pacer.sendLive(speechFrame);
+  timer.stepTick();
+  assert.equal(emitted.filter(item => item.isKeepalive).length, 1);
+
+  // Mute -> keepalive fires immediately on the next 40 ms tick even if live speech just arrived!
+  pacer.setMuted(true);
+  timer.stepTick();
+  assert.equal(emitted.filter(item => item.isKeepalive).length, 2);
+  pacer.stop();
+});
+
+test('GeminiLiveDecoder maps overlapping transcripts, tool calls, status/usage updates, reconnection, and Duplex silence gating', () => {
+  const decoder = new GeminiLiveDecoder({ gateSilence: true });
+  const decode = (message: Readonly<Record<string, unknown>>) => decoder.decode(JSON.stringify(message));
+
+  assert.deepEqual(decode({ event_type: 'interaction.created', interaction_id: 'i1' }), [{ type: 'ready', sessionId: 'i1' }]);
   assert.deepEqual(decode({ event_type: 'output.audio.start', mime_type: 'audio/pcm;rate=24000' }), []);
 
-  // Pure silence chunks before speech are dropped so assistantSpeaking stays false.
+  // Pure silence chunks before speech are dropped.
   const silentB64 = Buffer.from(pcm([0, 1, -1, 0])).toString('base64');
   const loudB64 = Buffer.from(pcm([0, 1200, -1200, 500])).toString('base64');
   assert.deepEqual(decode({ event_type: 'output.audio.append', data: silentB64 }), []);
 
-  // Audible audio emits audio_out, then hangs for DUPLEX_SILENCE_HANG_CHUNKS before emitting audio_done.
-  assert.deepEqual(decode({ event_type: 'output.audio.append', data: loudB64 }), [{ type: 'audio_out', audio: loudB64, sampleRate: 24000 }]);
+  // Audible audio emits audio, hangs DUPLEX_SILENCE_HANG_CHUNKS, then emits audioDone.
+  const firstAudio = decode({ event_type: 'output.audio.append', data: loudB64 });
+  assert.equal(firstAudio.length, 1);
+  assert.equal(firstAudio[0]?.type, 'audio');
 
   for (let i = 0; i < DUPLEX_SILENCE_HANG_CHUNKS - 1; i += 1) {
-    assert.deepEqual(decode({ event_type: 'output.audio.append', data: silentB64 }), [{ type: 'audio_out', audio: silentB64, sampleRate: 24000 }]);
+    assert.equal(decode({ event_type: 'output.audio.append', data: silentB64 })[0]?.type, 'audio');
   }
 
-  assert.deepEqual(decode({ event_type: 'output.audio.append', data: silentB64 }), [
-    { type: 'audio_out', audio: silentB64, sampleRate: 24000 },
-    { type: 'audio_done' },
-  ]);
+  const endAudio = decode({ event_type: 'output.audio.append', data: silentB64 });
+  assert.deepEqual(endAudio.map(e => e.type), ['audio', 'audioDone']);
   assert.deepEqual(decode({ event_type: 'output.audio.append', data: silentB64 }), []);
 
   // Overlapping user + model transcripts keyed by transcript_id; interim deltas skipped.
   decode({ event_type: 'output.transcript.start', transcript_id: 'tr_0', source: 'user' });
   decode({ event_type: 'output.transcript.start', transcript_id: 'tr_1', source: 'model' });
   assert.deepEqual(decode({ event_type: 'output.transcript.delta', transcript_id: 'tr_0', text: 'partial', transcription_type: 'interim' }), []);
-  assert.deepEqual(decode({ event_type: 'output.transcript.delta', transcript_id: 'tr_0', text: 'check ', transcription_type: 'final' }), [{ type: 'input_transcript_delta', delta: 'check ' }]);
-  assert.deepEqual(decode({ event_type: 'output.transcript.delta', transcript_id: 'tr_1', text: 'Sure!', transcription_type: 'final' }), [{ type: 'output_transcript_delta', delta: 'Sure!' }]);
-  assert.deepEqual(decode({ event_type: 'output.transcript.delta', transcript_id: 'tr_0', text: 'tests', transcription_type: 'final' }), [{ type: 'input_transcript_delta', delta: 'tests' }]);
-  assert.deepEqual(decode({ event_type: 'output.transcript.stop', transcript_id: 'tr_0' }), [{ type: 'input_transcript_done', text: 'check tests' }]);
-  assert.deepEqual(decode({ event_type: 'output.transcript.stop', transcript_id: 'tr_1' }), [{ type: 'output_transcript_done', text: 'Sure!' }]);
-
-  assert.deepEqual(decode({ event_type: 'function_call', call_id: 'fc_1', name: DELEGATE_TOOL_NAME, arguments: { summary: 'tests', request: 'Run tests' } }), [
-    { type: 'handoff', callId: 'fc_1', request: 'Run tests', summary: 'tests' },
+  assert.deepEqual(decode({ event_type: 'output.transcript.delta', transcript_id: 'tr_0', text: 'check ', transcription_type: 'final' }), [
+    { type: 'transcript', id: 'tr_0', source: 'user', delta: 'check ', text: 'check ', final: false },
   ]);
-  assert.deepEqual(decode({ event_type: 'function_call', call_id: 'fc_2', name: 'other', arguments: {} }), []);
-  assert.deepEqual(decode({ event_type: 'interaction.status_update', status: 'in_progress' }), []);
-  assert.deepEqual(decode({ event_type: 'step.start' }), []);
-  assert.equal(decode({ event_type: 'interaction.requires_reconnection' })[0]?.type, 'error');
+  assert.deepEqual(decode({ event_type: 'output.transcript.delta', transcript_id: 'tr_1', text: 'Sure!', transcription_type: 'final' }), [
+    { type: 'transcript', id: 'tr_1', source: 'assistant', delta: 'Sure!', text: 'Sure!', final: false },
+  ]);
+  assert.deepEqual(decode({ event_type: 'output.transcript.delta', transcript_id: 'tr_0', text: 'tests', transcription_type: 'final' }), [
+    { type: 'transcript', id: 'tr_0', source: 'user', delta: 'tests', text: 'check tests', final: false },
+  ]);
+  assert.deepEqual(decode({ event_type: 'output.transcript.stop', transcript_id: 'tr_0' }), [
+    { type: 'transcript', id: 'tr_0', source: 'user', delta: '', text: 'check tests', final: true },
+  ]);
+  assert.deepEqual(decode({ event_type: 'output.transcript.stop', transcript_id: 'tr_1' }), [
+    { type: 'transcript', id: 'tr_1', source: 'assistant', delta: '', text: 'Sure!', final: true },
+  ]);
+
+  // Any tool call decodes cleanly (ready for Slice 2's 4-tool surface).
+  assert.deepEqual(decode({ event_type: 'function_call', call_id: 'fc_1', name: 'pi_run', arguments: { summary: 'tests', request: 'Run tests' } }), [
+    { type: 'toolCall', callId: 'fc_1', name: 'pi_run', args: { summary: 'tests', request: 'Run tests' } },
+  ]);
+
+  // Usage & status parsing from both interaction.status_update and usage_update.
+  assert.deepEqual(decode({
+    event_type: 'interaction.status_update',
+    status: 'in_progress',
+    usage: { total_audio_seconds: 45, total_audio_video_seconds: 12, total_thought_tokens: 180 },
+  }), [{
+    type: 'status',
+    state: 'in_progress',
+    audioSeconds: 45,
+    videoSeconds: 12,
+    thinkingTokens: 180,
+  }]);
+  assert.deepEqual(decode({ event_type: 'usage_update', total_thought_tokens: 79 }), [{ type: 'status', thinkingTokens: 79 }]);
+
+  assert.deepEqual(decode({ event_type: 'interaction.requires_reconnection' }), [{ type: 'requiresReconnection' }]);
   const err = decode({ event_type: 'error', error: { code: 'PERMISSION_DENIED', message: 'API key invalid' } })[0];
   assert.ok(err && err.type === 'error' && err.fatal);
   assert.match(err.type === 'error' ? err.message : '', /GEMINI_API_KEY/);
 });
 
-test('Gemini Duplex 1 transport: Interactions handshake, keepalive silence, async tool result, and clean completion', async () => {
-  const fake = fakeSocket();
-  let url = '';
-  let headers: Readonly<Record<string, string>> = {};
+test('Gemini Live session auto-reconnects via interaction.connect on interaction.requires_reconnection without closing session', async () => {
+  const sockets: Array<ReturnType<typeof fakeSocket>> = [];
+  const timer = fakeClock();
 
-  const transport = createGeminiTransport({
+  const session = createGeminiLiveSession({
     apiKey: Redacted.make('test-key'),
     model: 'gemini-live-duplex-1',
     voice: 'Aoede',
     instructions: 'hi',
     wsUrl: GEMINI_INTERACTIONS_WS_URL,
-    keepaliveMs: 25,
-    createSocket: (target, options) => {
-      url = target;
-      headers = options.headers;
+    clock: timer.clock,
+    createSocket: () => {
+      const next = fakeSocket();
+      sockets.push(next);
 
-      return fake.socket;
+      return next.socket;
     },
   });
 
-  const events: Inbound[] = [];
-  transport.onEvent(event => events.push(event));
-  assert.equal(url, GEMINI_INTERACTIONS_WS_URL);
-  assert.equal(headers['x-goog-api-key'], 'test-key');
+  const events: VoiceSessionEvent[] = [];
+  session.onEvent(event => events.push(event));
 
-  await transport.start({ instructions: 'hi', voice: 'Aoede', model: 'gemini-live-duplex-1' });
-  transport.appendAudio(pcm(Array.from({ length: 480 }, () => 10)));
-  assert.equal(fake.sent.length, 0);
+  await session.start({ instructions: 'hi', voice: 'Aoede', model: 'gemini-live-duplex-1' });
+  sockets[0]!.fire('open');
+  assert.equal(JSON.parse(sockets[0]!.sent[0] ?? '{}').event_type, 'interaction.create');
 
-  fake.fire('open');
-  assert.equal(fake.sent.length, 1);
-  const create = JSON.parse(fake.sent[0] ?? '{}') as { event_type?: string; model?: string; store?: boolean };
-  assert.equal(create.event_type, 'interaction.create');
-  assert.equal(create.model, 'gemini-live-duplex-1');
-  assert.equal(create.store, false);
+  sockets[0]!.fire('message', JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_reconnect_1' }));
+  assert.deepEqual(events, [{ type: 'ready', sessionId: 'int_reconnect_1' }]);
 
-  fake.fire('message', JSON.stringify({ event_type: 'interaction.created', interaction_id: 'int_1' }));
-  assert.equal(events[0]?.type, 'session_ready');
-  assert.equal(fake.sent.length, 2);
-  const flushedAudio = JSON.parse(fake.sent[1] ?? '{}') as { event_type?: string; data?: string };
-  assert.equal(flushedAudio.event_type, 'input.audio.append');
-  assert.equal(Buffer.from(flushedAudio.data ?? '', 'base64').byteLength, 320 * 2);
+  // Server requests reconnection!
+  sockets[0]!.fire('message', JSON.stringify({ event_type: 'interaction.requires_reconnection' }));
+  assert.equal(sockets.length, 2);
+  assert.equal(sockets[0]!.isClosed(), true);
+  assert.equal(JSON.parse(sockets[0]!.sent.at(-1) ?? '{}').event_type, 'interaction.disconnect');
+  assert.equal(events.at(-1)?.type, 'reconnecting');
 
-  // Duplex 1 ignores appendSpeech (mid-session discrete text input is unsupported) and uses function_result for handoffs.
-  transport.appendSpeech('ignored');
-  assert.equal(fake.sent.length, 2);
-  transport.completeHandoff({ callId: 'fc_1', output: 'done' });
-  assert.equal(JSON.parse(fake.sent[2] ?? '{}').event_type, 'function_result');
+  // Old socket firing close after detach must NOT emit closed.
+  sockets[0]!.fire('close', 1000, Buffer.from(''));
+  assert.equal(events.some(e => e.type === 'closed'), false);
 
-  // Keepalive sends 3200-byte zero-PCM silence when no mic audio is flowing.
-  await new Promise(resolve => setTimeout(resolve, 65));
-  const keepaliveFrame = fake.sent.slice(3).map(raw => JSON.parse(raw) as { event_type?: string; data?: string }).find(frame => frame.event_type === 'input.audio.append');
-  assert.ok(keepaliveFrame);
-  assert.equal(Buffer.from(keepaliveFrame.data ?? '', 'base64').byteLength, GEMINI_INTERACTIONS_SILENCE_BYTES);
+  // Audio sent during reconnect buffers until interaction.connected.
+  session.sendAudio(Buffer.alloc(DUPLEX_KEEPALIVE_BYTES, 9));
+  sockets[1]!.fire('open');
+  assert.deepEqual(JSON.parse(sockets[1]!.sent[0] ?? '{}'), {
+    event_type: 'interaction.connect',
+    id: 'int_reconnect_1',
+  });
 
-  await transport.close();
-  assert.equal(JSON.parse(fake.sent.at(-1) ?? '{}').event_type, 'interaction.complete');
-  assert.equal(fake.isClosed(), true);
+  sockets[1]!.fire('message', JSON.stringify({ event_type: 'interaction.connected' }));
+  assert.equal(events.at(-1)?.type, 'ready');
+  assert.equal(sockets[1]!.sent.length, 2);
+  assert.equal(JSON.parse(sockets[1]!.sent[1] ?? '{}').event_type, 'input.audio.append');
+
+  await session.complete();
+  assert.equal(JSON.parse(sockets[1]!.sent.at(-1) ?? '{}').event_type, 'interaction.complete');
+  assert.equal(sockets[1]!.isClosed(), true);
+});
+
+test('Gemini close frames become actionable messages without leaking secrets', () => {
+  assert.match(geminiCloseMessage(1008, 'API key not valid') ?? '', /rejected GEMINI_API_KEY/);
+  assert.match(geminiCloseMessage(1007, 'Unknown name') ?? '', /refused the voice session setup/);
+  assert.equal(geminiCloseMessage(1000, ''), undefined);
+});
+
+test('Gemini Live session surfaces a fatal error when setup is refused before ready', async () => {
+  const fake = fakeSocket();
+
+  const session = createGeminiLiveSession({
+    apiKey: Redacted.make('bad-secret-value'),
+    model: 'gemini-live-1',
+    voice: 'Aoede',
+    instructions: 'hi',
+    wsUrl: GEMINI_INTERACTIONS_WS_URL,
+    createSocket: () => fake.socket,
+  });
+
+  const events: VoiceSessionEvent[] = [];
+  session.onEvent(event => events.push(event));
+  fake.fire('close', 1008, Buffer.from('API key not valid'));
+  const error = events.find(event => event.type === 'error');
+  assert.ok(error && error.type === 'error' && error.fatal);
+  assert.match(error.type === 'error' ? error.message : '', /GEMINI_API_KEY/);
+  assert.equal(JSON.stringify(events).includes('bad-secret-value'), false);
+  await session.disconnect();
 });

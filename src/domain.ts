@@ -48,6 +48,14 @@ export type Speech = typeof Speech.Type;
 
 export const Interleaved = Schema.Struct({ role: Schema.String, text: Schema.String });
 
+export const VoiceUsage = Schema.Struct({
+  audioSeconds: Schema.Number,
+  videoSeconds: Schema.Number,
+  thinkingTokens: Schema.Number,
+});
+
+export type VoiceUsage = typeof VoiceUsage.Type;
+
 export const VoiceState = Schema.Struct({
   phase: Phase,
   attemptId: Schema.Number,
@@ -56,6 +64,7 @@ export const VoiceState = Schema.Struct({
   speakerSuppressed: Schema.Boolean,
   userSpeaking: Schema.Boolean,
   assistantSpeaking: Schema.Boolean,
+  reconnecting: Schema.Boolean,
   inputGeneration: Schema.Number,
   latestInputWasVoice: Schema.Boolean,
   pendingTypedInput: Schema.NullOr(Schema.String),
@@ -73,6 +82,7 @@ export const VoiceState = Schema.Struct({
   micHistory: Schema.Array(Schema.Number),
   speakerHistory: Schema.Array(Schema.Number),
   heardUntil: Schema.NullOr(Schema.Number),
+  usage: VoiceUsage,
 });
 
 export type VoiceState = typeof VoiceState.Type;
@@ -81,11 +91,19 @@ export const MAX_TRANSCRIPT_BYTES = 1024;
 
 export const ECHO_TAIL_MS = 300;
 
-/** `halfDuplexExplicit` marks a user-set value; with an AEC host only an explicit `true` keeps the guard on. */
-export type EchoGuard = { readonly halfDuplex: boolean; readonly tailMs: number; readonly halfDuplexExplicit?: boolean };
+export const ECHO_GUARD_MODES = ['auto', 'on', 'off'] as const;
+
+export type EchoGuardMode = typeof ECHO_GUARD_MODES[number];
+
+/** `auto` enables true full-duplex when the Rust AEC host is active, and half-duplex only on SoX fallback. */
+export type EchoGuard = { readonly mode: EchoGuardMode; readonly tailMs: number };
 
 export function effectiveHalfDuplex(echo: EchoGuard, hostSupportsAec: boolean): boolean {
-  return hostSupportsAec ? echo.halfDuplexExplicit === true && echo.halfDuplex : echo.halfDuplex;
+  if (echo.mode === 'on') return true;
+
+  if (echo.mode === 'off') return false;
+
+  return !hostSupportsAec;
 }
 
 export const LEVEL_HISTORY_MAX = 40;
@@ -169,6 +187,7 @@ export function initialState(): VoiceState {
     speakerSuppressed: false,
     userSpeaking: false,
     assistantSpeaking: false,
+    reconnecting: false,
     inputGeneration: 0,
     latestInputWasVoice: false,
     pendingTypedInput: null,
@@ -186,6 +205,7 @@ export function initialState(): VoiceState {
     micHistory: [],
     speakerHistory: [],
     heardUntil: null,
+    usage: { audioSeconds: 0, videoSeconds: 0, thinkingTokens: 0 },
   };
 }
 
@@ -249,9 +269,35 @@ export function markBackendStarted(state: VoiceState): VoiceState {
 }
 
 export function markTransportReady(state: VoiceState): VoiceState {
+  if (state.phase === 'active' && state.reconnecting) return { ...state, reconnecting: false };
+
   if (state.phase !== 'starting') return state;
 
-  return maybeActivate({ ...state, transportReady: true });
+  return maybeActivate({ ...state, transportReady: true, reconnecting: false });
+}
+
+export function setReconnecting(state: VoiceState, reconnecting: boolean): VoiceState {
+  if (state.phase !== 'active' && state.phase !== 'starting') return state;
+
+  return { ...state, reconnecting };
+}
+
+export function noteUsage(
+  state: VoiceState,
+  patch: { readonly audioSeconds?: number; readonly videoSeconds?: number; readonly thinkingTokens?: number },
+): VoiceState {
+  if (state.phase !== 'active' && state.phase !== 'starting') return state;
+  const audioSeconds = patch.audioSeconds !== undefined ? Math.max(state.usage.audioSeconds, patch.audioSeconds) : state.usage.audioSeconds;
+  const videoSeconds = patch.videoSeconds !== undefined ? Math.max(state.usage.videoSeconds, patch.videoSeconds) : state.usage.videoSeconds;
+  const thinkingTokens = patch.thinkingTokens !== undefined ? Math.max(state.usage.thinkingTokens, patch.thinkingTokens) : state.usage.thinkingTokens;
+
+  if (
+    audioSeconds === state.usage.audioSeconds
+    && videoSeconds === state.usage.videoSeconds
+    && thinkingTokens === state.usage.thinkingTokens
+  ) return state;
+
+  return { ...state, usage: { audioSeconds, videoSeconds, thinkingTokens } };
 }
 
 export function beginStop(state: VoiceState): VoiceState {
@@ -312,11 +358,11 @@ export function micOpen(state: VoiceState, halfDuplex: boolean): boolean {
 export function noteTypedInput(state: VoiceState, text: string): VoiceState {
   if (state.phase !== 'active') return state;
 
+  // Suppress auto-speaking the typed Pi turn's result, but NEVER mute conversational voice playback.
   return {
     ...state,
     latestInputWasVoice: false,
     inputGeneration: state.inputGeneration + 1,
-    speakerSuppressed: true,
     pendingTypedInput: text,
     pendingSpeech: [],
   };
@@ -421,6 +467,8 @@ export function statusPresentation(state: VoiceState): StatusPresentation | unde
   if (state.phase === 'starting') return { glyph: STATUS_GLYPH.connecting, label: 'connecting', role: 'dim' };
 
   if (state.phase === 'stopping') return { glyph: STATUS_GLYPH.connecting, label: 'stopping', role: 'dim' };
+
+  if (state.reconnecting) return { glyph: STATUS_GLYPH.connecting, label: 'reconnecting', role: 'dim' };
 
   if (state.microphoneMuted) return { glyph: STATUS_GLYPH.muted, label: 'muted', role: 'muted' };
 

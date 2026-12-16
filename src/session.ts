@@ -1,36 +1,38 @@
+import { Option, Schema } from 'effect';
 import {
+  applyTranscriptDelta,
   beginStart,
   beginStop,
   completeDelegation,
   completeTranscript,
   effectiveHalfDuplex,
-  LEVEL_SAMPLE_MS,
-  noteHeard,
-  peakOf,
-  sampleLevels,
   fail,
   fingerprint,
+  LEVEL_SAMPLE_MS,
   markBackendStarted,
   markTransportReady,
   micOpen,
-  noteUserSpeech,
+  noteHeard,
   noteTypedInput,
+  noteUsage,
+  noteUserSpeech,
   noteVoiceInput,
+  pcmDurationMs,
+  peakOf,
   queueSpeech,
   requestRetry,
   reset,
-  pcmDurationMs,
+  sampleLevels,
   setAssistantSpeaking,
+  setReconnecting,
   takeQueuedSpeech,
   toggleMute,
-  applyTranscriptDelta,
   type EchoGuard,
   type VoiceState,
 } from './domain.ts';
-import { wrapDelegation, speakableFinalText } from './delegation.ts';
+import { speakableFinalText, wrapDelegation } from './delegation.ts';
 import { SAMPLE_RATE, type Media } from './media.ts';
-import type { Inbound } from './protocol.ts';
-import type { Transport } from './transport.ts';
+import { DELEGATE_TOOL_NAME, type VoiceSession, type VoiceSessionEvent } from './voice-session.ts';
 
 export const STARTUP_TIMEOUT_MS = 10_000;
 
@@ -61,6 +63,13 @@ export interface Host {
   retryOnce(): void;
 }
 
+const DelegateArgs = Schema.Struct({
+  summary: Schema.optionalKey(Schema.String),
+  request: Schema.optionalKey(Schema.String),
+  input: Schema.optionalKey(Schema.String),
+  task: Schema.optionalKey(Schema.String),
+});
+
 export class VoiceLoop {
   private current: VoiceState;
   private unsubEvent: (() => void) | undefined;
@@ -75,25 +84,29 @@ export class VoiceLoop {
   private detached = false;
   private micPeak = 0;
   private speakerPeak = 0;
+
   constructor(
     private readonly media: Media,
-    private readonly transport: Transport,
+    private readonly session: VoiceSession,
     private readonly host: Host,
     initial: VoiceState,
     private readonly interruptResponse = true,
-    private readonly echo: EchoGuard = { halfDuplex: false, tailMs: 0 },
+    private readonly echo: EchoGuard = { mode: 'off', tailMs: 0 },
     private readonly hostSupportsAec = false,
     private readonly clock: LevelClock = systemClock,
   ) {
     this.current = initial;
   }
+
   get state(): VoiceState { return this.current; }
+
   attach(): void {
     this.detached = false;
-    this.unsubEvent = this.transport.onEvent(event => this.dispatch(event));
+    this.unsubEvent = this.session.onEvent(event => this.dispatch(event));
     this.unsubCapture = this.media.onCapture(frame => this.capture(frame));
     this.unsubMediaError = this.media.onError(message => this.dispatch({ type: 'error', message, fatal: true }));
   }
+
   detach(): void {
     this.detached = true;
     this.clearNegotiateTimer();
@@ -108,29 +121,45 @@ export class VoiceLoop {
     this.unsubCapture = undefined;
     this.unsubMediaError = undefined;
   }
+
   begin(input?: { readonly agentTurnRunning?: boolean; readonly startupRetry?: VoiceState['startupRetry'] }): boolean {
     this.replace(beginStart(this.current, input));
 
     return this.current.phase === 'starting';
   }
+
   armStartup(timeoutMs = STARTUP_TIMEOUT_MS): void {
     if (this.current.phase === 'starting') this.armNegotiateTimeout(timeoutMs);
   }
+
   markBackend(): void { this.replace(markBackendStarted(this.current)); }
+
   requestStop(): void {
-    this.flushTail();
+    // Full-duplex sessions must not turn casual closing remarks into surprise Pi coding tasks.
+    if (!this.session.capabilities.fullDuplex) this.flushTail();
     this.replace(beginStop(this.current));
   }
+
   abandon(): void { this.replace(beginStop(this.current)); }
+
   finishStop(): void { this.replace(reset(this.current)); }
-  mute(): void { this.replace(toggleMute(this.current)); }
+
+  mute(): void {
+    this.replace(toggleMute(this.current));
+  }
+
   typed(text: string): void {
     if (this.current.phase !== 'active') return;
 
     this.replace(noteTypedInput(this.current, text));
-    this.media.clearPlayback();
-    this.stopPlaybackTracking();
+
+    // Only clear buffered playback on turn-based sessions; never hard-cut Duplex 1 or mute future voice dialogue.
+    if (!this.session.capabilities.fullDuplex) {
+      this.media.clearPlayback();
+      this.stopPlaybackTracking();
+    }
   }
+
   settled(text: string): void {
     if (this.current.phase !== 'active' || (!this.current.awaitingDelegation && this.pendingCallIds.length === 0)) return;
     const speakable = speakableFinalText(text);
@@ -144,31 +173,41 @@ export class VoiceLoop {
 
     this.finishHandoff(undefined);
   }
-  dispatch(event: Inbound): void {
+
+  dispatch(event: VoiceSessionEvent): void {
     try { this.dispatchEvent(event); }
     catch (error) {
       const message = error instanceof Error ? error.message : 'Voice event handling failed';
       this.host.notify(message, 'error');
     }
   }
-  private dispatchEvent(event: Inbound): void {
+
+  private dispatchEvent(event: VoiceSessionEvent): void {
     switch (event.type) {
-      case 'session_ready':
+      case 'ready':
         this.clearNegotiateTimer();
         this.replace(markTransportReady(this.current));
 
         return;
-      case 'speech_started':
+      case 'reconnecting':
+        this.replace(setReconnecting(this.current, true));
+
+        return;
+      case 'status':
+        this.replace(noteUsage(this.current, event));
+
+        return;
+      case 'speechStarted':
         this.replace(noteUserSpeech(this.current, true));
 
-        if (this.interruptResponse) {
+        if (this.session.capabilities.serverInterrupts && this.interruptResponse) {
           if (this.current.assistantSpeaking) this.replace(noteHeard(this.current, this.clock.now()));
           this.media.clearPlayback();
           this.stopPlaybackTracking();
         }
 
         return;
-      case 'speech_stopped':
+      case 'speechStopped':
         this.replace(noteUserSpeech(this.current, false));
 
         return;
@@ -178,32 +217,25 @@ export class VoiceLoop {
         this.stopPlaybackTracking();
 
         return;
-      case 'input_transcript_delta':
-        this.replace(applyTranscriptDelta(this.current, 'user', event.delta));
+      case 'transcript':
+        if (event.final) {
+          const updated = completeTranscript(this.current, event.source, event.text);
+          this.replace(event.source === 'user' ? noteUserSpeech(updated, false) : updated);
+        } else if (event.delta) {
+          this.replace(applyTranscriptDelta(this.current, event.source, event.delta));
+        }
 
         return;
-      case 'input_transcript_done':
-        this.replace(noteUserSpeech(completeTranscript(this.current, 'user', event.text), false));
-
-        return;
-      case 'output_transcript_delta':
-        this.replace(applyTranscriptDelta(this.current, 'assistant', event.delta));
-
-        return;
-      case 'output_transcript_done':
-        this.replace(completeTranscript(this.current, 'assistant', event.text));
-
-        return;
-      case 'audio_done':
+      case 'audioDone':
         this.media.finishPlayback();
 
         return;
-      case 'audio_out':
-        this.play(event.audio, event.sampleRate);
+      case 'audio':
+        this.play(event.pcm24k);
 
         return;
-      case 'handoff':
-        this.handoff(event.callId, event.request, event.summary);
+      case 'toolCall':
+        this.handleToolCall(event.callId, event.name, event.args);
 
         return;
       case 'error':
@@ -235,20 +267,33 @@ export class VoiceLoop {
         return;
     }
   }
+
+  private handleToolCall(callId: string, name: string, args: Readonly<Record<string, unknown>>): void {
+    if (name !== DELEGATE_TOOL_NAME) return;
+    const parsed = Schema.decodeUnknownOption(DelegateArgs)(args);
+
+    if (Option.isNone(parsed)) return;
+    const request = (parsed.value.request ?? parsed.value.input ?? parsed.value.task ?? '').trim();
+
+    if (!request) return;
+    const summary = parsed.value.summary?.trim();
+    this.handoff(callId, request, summary);
+  }
+
   private capture(frame: Uint8Array): void {
     if (!micOpen(this.current, effectiveHalfDuplex(this.echo, this.hostSupportsAec))) return;
     this.micPeak = Math.max(this.micPeak, peakOf(frame));
-    this.transport.appendAudio(frame);
+    this.session.sendAudio(frame);
   }
-  private play(audio: string, sampleRate: number): void {
-    if (this.current.phase !== 'active' || this.current.speakerSuppressed || !this.current.latestInputWasVoice) return;
 
-    if (sampleRate !== SAMPLE_RATE) return;
-    const bytes = Buffer.from(audio, 'base64');
-    this.media.writePlayback(bytes);
-    this.speakerPeak = Math.max(this.speakerPeak, peakOf(bytes));
-    this.trackPlayback(bytes.byteLength);
+  private play(pcm24k: Uint8Array): void {
+    // Conversational voice replies MUST play even after the user typed a turn in Pi.
+    if (this.current.phase !== 'active' || this.current.speakerSuppressed || pcm24k.byteLength === 0) return;
+    this.media.writePlayback(pcm24k);
+    this.speakerPeak = Math.max(this.speakerPeak, peakOf(pcm24k));
+    this.trackPlayback(pcm24k.byteLength);
   }
+
   private trackPlayback(bytes: number): void {
     const now = Date.now();
     this.playbackUntil = Math.max(now, this.playbackUntil) + pcmDurationMs(bytes, SAMPLE_RATE);
@@ -261,12 +306,14 @@ export class VoiceLoop {
       this.replace(setAssistantSpeaking(this.current, false));
     }, this.playbackUntil + this.echo.tailMs - now);
   }
+
   private stopPlaybackTracking(): void {
     if (this.playbackTimer !== undefined) clearTimeout(this.playbackTimer);
     this.playbackTimer = undefined;
     this.playbackUntil = 0;
     this.replace(setAssistantSpeaking(this.current, false));
   }
+
   private handoff(callId: string, request: string, summary?: string): void {
     if (callId) {
       if (this.seenHandoffs.has(callId)) return;
@@ -278,7 +325,9 @@ export class VoiceLoop {
     this.replace(voiced.state);
 
     if (!voiced.maySpeak) {
-      if (callId) this.transport.completeHandoff({ callId });
+      if (callId) {
+        this.session.sendToolResult(callId, DELEGATE_TOOL_NAME, { status: 'ok', silent: true, message: 'Duplicate request ignored.' });
+      }
 
       return;
     }
@@ -286,24 +335,26 @@ export class VoiceLoop {
     this.pendingCallIds.push(callId);
     this.host.sendDelegation(wrapDelegation(summary ? { request, summary } : { request }));
   }
+
   private flushSpeech(): void {
     const taken = takeQueuedSpeech(this.current);
     this.replace(taken.state);
     this.finishHandoff(taken.speech?.text);
   }
+
   private finishHandoff(output: string | undefined): void {
     const callId = this.pendingCallIds.shift();
 
     if (this.pendingCallIds.length === 0) this.replace(completeDelegation(this.current));
 
     if (callId) {
-      const handoff: { callId: string; output?: string } = { callId };
+      const payload = output
+        ? { status: 'ok', result: output }
+        : { status: 'ok', silent: true, message: 'Background agent finished. Nothing new to say.' };
 
-      if (output) handoff.output = output;
-
-      this.transport.completeHandoff(handoff);
+      this.session.sendToolResult(callId, DELEGATE_TOOL_NAME, payload);
     } else if (output) {
-      this.transport.appendSpeech(output);
+      this.session.sendContextText?.(output);
     }
   }
 
@@ -320,6 +371,7 @@ export class VoiceLoop {
     this.replace(voiced.state);
     this.host.sendDelegation(wrapDelegation({ request: text, source: 'transcript_tail_flush' }));
   }
+
   private armNegotiateTimeout(timeoutMs: number): void {
     this.clearNegotiateTimer();
     this.negotiateTimer = setTimeout(() => {
@@ -338,20 +390,24 @@ export class VoiceLoop {
       this.host.retryOnce();
     }, timeoutMs);
   }
+
   private clearNegotiateTimer(): void {
     if (this.negotiateTimer) clearTimeout(this.negotiateTimer);
     this.negotiateTimer = undefined;
   }
+
   private startSampler(): void {
     if (this.sampler !== undefined) return;
     this.sampler = this.clock.setInterval(() => this.sample(), LEVEL_SAMPLE_MS);
   }
+
   private stopSampler(): void {
     if (this.sampler !== undefined) this.clock.clearInterval(this.sampler);
     this.sampler = undefined;
     this.micPeak = 0;
     this.speakerPeak = 0;
   }
+
   private sample(): void {
     const next = sampleLevels(this.current, this.micPeak, this.speakerPeak, this.clock.now());
     this.micPeak = 0;
@@ -359,7 +415,9 @@ export class VoiceLoop {
 
     if (next !== this.current) this.replace(next);
   }
+
   private replace(next: VoiceState): void {
+    const muteChanged = next.microphoneMuted !== this.current.microphoneMuted;
     this.current = next;
     this.host.setStatus(next);
     const live = next.phase === 'active' || next.phase === 'starting';
@@ -367,5 +425,7 @@ export class VoiceLoop {
     if (live && !this.detached) this.startSampler();
     else this.stopSampler();
     this.media.setCaptureEnabled(live && !next.microphoneMuted);
+
+    if (muteChanged) this.session.setMuted?.(next.microphoneMuted);
   }
 }

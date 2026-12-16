@@ -4,6 +4,7 @@ import {
   applyTranscriptDelta,
   beginStart,
   beginStop,
+  effectiveHalfDuplex,
   fail,
   fingerprint,
   initialState,
@@ -12,10 +13,12 @@ import {
   markBackendStarted,
   markTransportReady,
   noteTypedInput,
+  noteUsage,
   noteUserSpeech,
   pcmDurationMs,
   reset,
   setAssistantSpeaking,
+  setReconnecting,
   noteVoiceInput,
   queueSpeech,
   requestRetry,
@@ -57,17 +60,15 @@ test('footer icon is absent when inactive, muted when capture is off', () => {
   assert.equal(statusLine(toggleMute(active)), `${STATUS_GLYPH.muted}  muted`);
 });
 
-test('typed input suppresses speaker and invalidates queued speech', () => {
+test('typed input invalidates queued Pi speech without muting conversational voice', () => {
   let state = markTransportReady(markBackendStarted(beginStart(initialState())));
   state = noteVoiceInput(state, 'list the files').state;
   state = queueSpeech(state, 'do not speak this');
   assert.equal(state.pendingSpeech.length, 1);
   state = noteTypedInput(state, 'typed steer');
   assert.equal(state.latestInputWasVoice, false);
-  assert.equal(state.speakerSuppressed, true);
+  assert.equal(state.speakerSuppressed, false);
   assert.equal(state.pendingSpeech.length, 0);
-  assert.equal(statusLine(state), `${STATUS_GLYPH.typing}  typing`);
-  assert.equal(footerIconRole(state), 'warning');
   const taken = takeQueuedSpeech(queueSpeech(state, 'still typed'));
   assert.equal(taken.speech, undefined);
 });
@@ -114,10 +115,25 @@ test('status priority follows Codex: hearing, speaking, thinking, listening', ()
 
   for (const state of [hearing, both, speaking, thinking]) {
     assert.equal(statusPresentation(toggleMute(state))?.label, 'muted');
-    assert.equal(statusPresentation(noteTypedInput(state, 'typed steer'))?.label, 'typing');
+    assert.equal(statusPresentation(setReconnecting(state, true))?.label, 'reconnecting');
   }
 
   assert.deepEqual(statusPresentation(active), { glyph: STATUS_GLYPH.listening, label: 'listening', role: 'accent' });
+});
+
+test('effectiveHalfDuplex defaults to full-duplex with AEC and half-duplex on SoX', () => {
+  assert.equal(effectiveHalfDuplex({ mode: 'auto', tailMs: 300 }, true), false);
+  assert.equal(effectiveHalfDuplex({ mode: 'auto', tailMs: 300 }, false), true);
+  assert.equal(effectiveHalfDuplex({ mode: 'on', tailMs: 300 }, true), true);
+  assert.equal(effectiveHalfDuplex({ mode: 'off', tailMs: 300 }, false), false);
+});
+
+test('noteUsage tracks monotonic cumulative counters while live', () => {
+  const active = markTransportReady(markBackendStarted(beginStart(initialState())));
+  const updated = noteUsage(active, { audioSeconds: 15, thinkingTokens: 79 });
+  assert.deepEqual(updated.usage, { audioSeconds: 15, videoSeconds: 0, thinkingTokens: 79 });
+  const monotonic = noteUsage(updated, { audioSeconds: 10, videoSeconds: 3 });
+  assert.deepEqual(monotonic.usage, { audioSeconds: 15, videoSeconds: 3, thinkingTokens: 79 });
 });
 
 test('a fatal failure shows an error until the next start', () => {

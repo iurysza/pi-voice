@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Effect, Option } from 'effect';
-import { acquireHelperMedia, helperBinaryPath, parseHelperLine, resolveAudioHost, FRAME_BYTES } from '../src/media.ts';
+import { acquireHelperMedia, frameBytesForRate, helperBinaryPath, parseHelperLine, resolveAudioHost, FRAME_BYTES } from '../src/media.ts';
 
 function fakeHelper(body: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-voice-host-'));
@@ -88,24 +88,31 @@ test('helperBinaryPath resolves to the package host dir, not dist', () => {
   }
 });
 
-test('helper gets --control-fd 3 and clearPlayback writes F to fd 3', async () => {
+test('helper gets --control-fd 3, --capture-rate, --max-playout-ms and frames 40 ms chunks at 16 kHz', async () => {
   const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'pi-voice-ctl-')), 'log.txt');
 
   const file = fakeHelper(`
 const fs = require('node:fs');
 fs.writeFileSync(${JSON.stringify(log)}, 'args:' + process.argv.slice(2).join(' ') + '\\n');
 fs.createReadStream(null, { fd: 3 }).on('data', d => fs.appendFileSync(${JSON.stringify(log)}, 'ctl:' + d.toString() + '\\n'));
-process.stdin.resume();
-process.stderr.write('{"event":"ready"}\\n');
+process.stdin.on('data', chunk => process.stdout.write(chunk));
+process.stderr.write('{"event":"ready","captureRate":16000,"maxPlayoutMs":250}\\n');
 `);
 
   await Effect.runPromise(Effect.scoped(Effect.gen(function*() {
-    const media = yield* acquireHelperMedia({ path: file });
+    const media = yield* acquireHelperMedia({ path: file, captureRate: 16_000, maxPlayoutMs: 250 });
+    assert.equal(media.captureSampleRate, 16_000);
+    const frames: Uint8Array[] = [];
+    media.onCapture(frame => frames.push(frame));
+    media.writePlayback(Buffer.alloc(1280, 5));
+    yield* Effect.promise(() => new Promise<void>(resolve => { const t = setInterval(() => { if (frames.length > 0) { clearInterval(t); resolve(); } }, 10); }));
+    assert.equal(frames[0]?.byteLength, frameBytesForRate(16_000));
+    assert.equal(frames[0]?.byteLength, 1280);
     media.clearPlayback();
     yield* Effect.promise(() => new Promise<void>(resolve => { const t = setInterval(() => { if (fs.existsSync(log) && fs.readFileSync(log, 'utf8').includes('ctl:F')) { clearInterval(t); resolve(); } }, 10); }));
   })));
   const text = fs.readFileSync(log, 'utf8');
-  assert.match(text, /args:--control-fd 3/);
+  assert.match(text, /args:--control-fd 3 --capture-rate 16000 --max-playout-ms 250/);
   assert.match(text, /ctl:F/);
 });
 

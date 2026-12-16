@@ -4,9 +4,9 @@ import { lstat, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { Effect, Option, Result, Schema } from 'effect';
-import { VoiceError, atomic, decodeJson, requireValue, type Json } from './domain.ts';
+import { ECHO_GUARD_MODES, VoiceError, atomic, decodeJson, requireValue, type EchoGuardMode, type Json } from './domain.ts';
 import { SAMPLE_RATE, commandSampleRate } from './media.ts';
-import { storedLiveInstructions } from './prompt.ts';
+import { DUPLEX_STYLES, storedLiveInstructions } from './prompt.ts';
 import { PROVIDERS, PROVIDER_PROFILES, defaultProvider, knownVoice, modelFor, providerWsUrl, voiceFor, type Provider } from './providers.ts';
 
 export const DEFAULT_SETTINGS_PATH = join(homedir(), '.config/pi-voice/settings.json');
@@ -27,6 +27,16 @@ export const AUDIO_HOSTS = ['auto', 'helper', 'sox'] as const;
 
 export const AudioHostChoice = Schema.Literals(AUDIO_HOSTS);
 
+export const EchoGuardChoice = Schema.Literals(ECHO_GUARD_MODES);
+
+export const THINKING_LEVELS = ['low', 'medium', 'high'] as const;
+
+export const ThinkingLevelChoice = Schema.Literals(THINKING_LEVELS);
+
+export type ThinkingLevel = typeof ThinkingLevelChoice.Type;
+
+export const DuplexStyleChoice = Schema.Literals(DUPLEX_STYLES);
+
 // ctrl+m is the Enter byte (\r) in terminals, so it must never be the default.
 export const DEFAULT_MUTE_SHORTCUT = 'alt+m';
 
@@ -42,7 +52,10 @@ export const VoiceSettings = Schema.Struct({
   vadThreshold: Schema.Number,
   vadSilenceDurationMs: Schema.Number,
   interruptResponse: Schema.Boolean,
-  halfDuplex: Schema.Boolean,
+  echoGuard: EchoGuardChoice,
+  thinkingLevel: ThinkingLevelChoice,
+  googleSearch: Schema.Boolean,
+  duplexStyle: DuplexStyleChoice,
   playbackPaddingMs: Schema.Number,
   showBackendMessages: Schema.Boolean,
   showStatusLine: Schema.Boolean,
@@ -66,7 +79,10 @@ export const DEFAULT_SETTINGS: VoiceSettings = {
   vadThreshold: 0.7,
   vadSilenceDurationMs: 700,
   interruptResponse: true,
-  halfDuplex: true,
+  echoGuard: 'auto',
+  thinkingLevel: 'medium',
+  googleSearch: false,
+  duplexStyle: 'balanced',
   playbackPaddingMs: 150,
   showBackendMessages: false,
   showStatusLine: true,
@@ -88,7 +104,11 @@ const FileSettings = Schema.Struct({
   vadThreshold: Schema.optionalKey(Schema.Unknown),
   vadSilenceDurationMs: Schema.optionalKey(Schema.Unknown),
   interruptResponse: Schema.optionalKey(Schema.Unknown),
+  echoGuard: Schema.optionalKey(Schema.Unknown),
   halfDuplex: Schema.optionalKey(Schema.Unknown),
+  thinkingLevel: Schema.optionalKey(Schema.Unknown),
+  googleSearch: Schema.optionalKey(Schema.Unknown),
+  duplexStyle: Schema.optionalKey(Schema.Unknown),
   playbackPaddingMs: Schema.optionalKey(Schema.Unknown),
   showBackendMessages: Schema.optionalKey(Schema.Unknown),
   showStatusLine: Schema.optionalKey(Schema.Unknown),
@@ -129,12 +149,30 @@ function audioControls(value: typeof FileSettings.Type) {
     return fallback;
   }
 
+  function readEchoGuard(): EchoGuardMode {
+    if (value.echoGuard !== undefined) return read('echoGuard', value.echoGuard, EchoGuardChoice, DEFAULT_SETTINGS.echoGuard);
+
+    // Backwards compat: honor legacy `halfDuplex: false`, but ignore stale `halfDuplex: true`
+    // written by older settings panels so AEC hosts run in true full-duplex mode by default.
+    if (value.halfDuplex !== undefined) {
+      const legacy = Schema.decodeUnknownOption(Schema.Boolean)(value.halfDuplex);
+
+      if (Option.isSome(legacy)) return legacy.value ? 'auto' : 'off';
+      diagnostics.push('Invalid voice halfDuplex; using auto.');
+    }
+
+    return DEFAULT_SETTINGS.echoGuard;
+  }
+
   return {
     settings: {
       vadThreshold: read('vadThreshold', value.vadThreshold, VadThreshold, DEFAULT_SETTINGS.vadThreshold),
       vadSilenceDurationMs: read('vadSilenceDurationMs', value.vadSilenceDurationMs, VadSilence, DEFAULT_SETTINGS.vadSilenceDurationMs),
       interruptResponse: read('interruptResponse', value.interruptResponse, Schema.Boolean, DEFAULT_SETTINGS.interruptResponse),
-      halfDuplex: read('halfDuplex', value.halfDuplex, Schema.Boolean, DEFAULT_SETTINGS.halfDuplex),
+      echoGuard: readEchoGuard(),
+      thinkingLevel: read('thinkingLevel', value.thinkingLevel, ThinkingLevelChoice, DEFAULT_SETTINGS.thinkingLevel),
+      googleSearch: read('googleSearch', value.googleSearch, Schema.Boolean, DEFAULT_SETTINGS.googleSearch),
+      duplexStyle: read('duplexStyle', value.duplexStyle, DuplexStyleChoice, DEFAULT_SETTINGS.duplexStyle),
       playbackPaddingMs: read('playbackPaddingMs', value.playbackPaddingMs, PlaybackPadding, DEFAULT_SETTINGS.playbackPaddingMs),
       showBackendMessages: read('showBackendMessages', value.showBackendMessages, Schema.Boolean, DEFAULT_SETTINGS.showBackendMessages),
       showStatusLine: read('showStatusLine', value.showStatusLine, Schema.Boolean, DEFAULT_SETTINGS.showStatusLine),
@@ -197,6 +235,8 @@ export function resolveSession(settings: Pick<VoiceSettings, 'provider' | 'model
   const model = modelFor(provider, settings.model);
 
   if (model.foreign) notes.push(`Model ${settings.model} is not a ${profile.label} model. Using ${model.model}.`);
+
+  if (model.migratedFrom) notes.push(`Model ${model.migratedFrom} is retired; using ${model.model}.`);
   const voice = settings.voice ? voiceFor(provider, settings.voice) : { voice: profile.defaultVoice, mapped: 'same' as const };
 
   if (voice.mapped !== 'same') notes.push(`Voice ${settings.voice} is not a ${profile.label} voice. Using ${voice.voice}.`);
@@ -226,8 +266,9 @@ export function canonicalizeSettings(input: VoiceSettings): { settings: VoiceSet
 
   for (const [label, command] of [['capture', input.captureCommand], ['playback', input.playbackCommand]] as const) {
     const rate = commandSampleRate(command);
+    const allowed = label === 'capture' ? rate === '16000' || rate === String(SAMPLE_RATE) : rate === String(SAMPLE_RATE);
 
-    if (rate && rate !== String(SAMPLE_RATE)) diagnostics.push(`Voice ${label} uses sample rate ${rate}; voice audio is ${SAMPLE_RATE} Hz.`);
+    if (rate && !allowed) diagnostics.push(`Voice ${label} uses sample rate ${rate}; voice audio is ${SAMPLE_RATE} Hz.`);
   }
 
   return {
@@ -274,17 +315,9 @@ export function settingsDiagnostics(raw: unknown): string[] {
   }).diagnostics.concat(audioControls(value).diagnostics, value.provider === undefined || Option.isSome(Schema.decodeUnknownOption(ProviderSetting)(value.provider)) ? [] : ['Invalid voice provider; using auto.']);
 }
 
-/** True when the settings file itself contains a halfDuplex key. */
-export function hasExplicitHalfDuplex(raw: unknown): boolean {
-  const parsed = Schema.decodeUnknownOption(FileSettings)(raw);
-
-  return Option.isSome(parsed) && parsed.value.halfDuplex !== undefined;
-}
-
 export const LoadedSettings = Schema.Struct({
   path: Schema.String,
   loaded: Schema.Boolean,
-  halfDuplexExplicit: Schema.Boolean,
   settings: VoiceSettings,
   diagnostics: Schema.Array(Schema.String),
 });
@@ -301,23 +334,22 @@ export const loadSettings = Effect.fn('loadSettings')(function*(path = DEFAULT_S
     const code = Schema.decodeUnknownOption(Schema.Struct({ code: Schema.String }))(text.failure);
 
     if (Option.isSome(code) && code.value.code === 'ENOENT') {
-      return { path, loaded: false, halfDuplexExplicit: false, settings: DEFAULT_SETTINGS, diagnostics: [] };
+      return { path, loaded: false, settings: DEFAULT_SETTINGS, diagnostics: [] };
     }
 
     const message = text.failure instanceof Error ? text.failure.message : 'unknown settings error';
 
-    return { path, loaded: false, halfDuplexExplicit: false, settings: DEFAULT_SETTINGS, diagnostics: [`Failed to read voice settings: ${message}`] };
+    return { path, loaded: false, settings: DEFAULT_SETTINGS, diagnostics: [`Failed to read voice settings: ${message}`] };
   }
 
   return yield* atomic(() => {
     const json = decodeJson(Schema.Json, JSON.parse(text.success), 'Malformed voice settings JSON');
     const settings = normalizeSettings(json);
 
-    return { path, loaded: true, halfDuplexExplicit: hasExplicitHalfDuplex(json), settings, diagnostics: settingsDiagnostics(json) };
+    return { path, loaded: true, settings, diagnostics: settingsDiagnostics(json) };
   }).pipe(Effect.catch((error: VoiceError) => Effect.succeed({
     path,
     loaded: false,
-    halfDuplexExplicit: false,
     settings: DEFAULT_SETTINGS,
     diagnostics: [`Failed to read voice settings: ${error.message}`],
   })));
@@ -344,7 +376,10 @@ const VoicePreferences = Schema.Struct({
   vadThreshold: VadThreshold,
   vadSilenceDurationMs: VadSilence,
   interruptResponse: Schema.Boolean,
-  halfDuplex: Schema.Boolean,
+  echoGuard: EchoGuardChoice,
+  thinkingLevel: Schema.optionalKey(ThinkingLevelChoice),
+  googleSearch: Schema.optionalKey(Schema.Boolean),
+  duplexStyle: Schema.optionalKey(DuplexStyleChoice),
   playbackPaddingMs: PlaybackPadding,
   showBackendMessages: Schema.Boolean,
   showStatusLine: Schema.Boolean,
@@ -357,7 +392,7 @@ export type VoicePreferences = typeof VoicePreferences.Type;
 
 // Merge a checked patch into the file, preserving capture/playback commands and other user-owned keys.
 // Invalid files and credential-bearing files must not be rewritten or backed up.
-const writeSettingsPatch = Effect.fn('writeSettingsPatch')(function*(patch: Record<string, Json>, path: string) {
+const writeSettingsPatch = Effect.fn('writeSettingsPatch')(function*(patch: Record<string, Json>, path: string, removeKeys: readonly string[] = []) {
   yield* Effect.tryPromise({
     try: async () => {
       let current: Record<string, Json> = {};
@@ -379,11 +414,15 @@ const writeSettingsPatch = Effect.fn('writeSettingsPatch')(function*(patch: Reco
         if (Option.isNone(code) || code.value.code !== 'ENOENT') throw error;
       }
 
+      const merged: Record<string, Json> = { ...current, ...patch };
+
+      for (const key of removeKeys) delete merged[key];
+
       await mkdir(dirname(path), { recursive: true, mode: 0o700 });
       const temporary = `${path}.${randomUUID()}.tmp`;
 
       try {
-        await writeFile(temporary, JSON.stringify({ ...current, ...patch }, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
+        await writeFile(temporary, JSON.stringify(merged, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
         await rename(temporary, path);
       } finally { await rm(temporary, { force: true }); }
     },
@@ -401,7 +440,7 @@ export const saveVoicePreferences = Effect.fn('saveVoicePreferences')(function*(
   if (preferences.model !== undefined) payload.model = preferences.model.trim();
   const checked = yield* atomic(() => decodeJson(VoicePreferences, payload, 'Invalid voice preferences'));
 
-  yield* writeSettingsPatch(checked, path);
+  yield* writeSettingsPatch(checked, path, ['halfDuplex']);
 });
 
 /** `/voice provider <name>`: persist only the provider. */

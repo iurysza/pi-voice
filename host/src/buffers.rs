@@ -114,15 +114,25 @@ pub struct Buffers {
     pub failure: Failure,
 }
 
+pub const DEFAULT_PLAYBACK_MS: u32 = 500;
+
 impl Buffers {
+    #[cfg(test)]
     pub fn new(input_rate: u32, output_rate: u32) -> Self {
+        Self::with_playback_ms(input_rate, output_rate, DEFAULT_PLAYBACK_MS)
+    }
+
+    pub fn with_playback_ms(input_rate: u32, output_rate: u32, playback_ms: u32) -> Self {
         // One second of headroom for worker scheduling; the processor fails on >500 ms age.
         let capacity = |rate: u32| (rate as usize).div_ceil(BLOCK) + 8;
+        // Leave headroom for at least one 20 ms feed step plus a couple of blocks.
+        let min_playback_blocks = (output_rate as usize / 50).div_ceil(BLOCK) + 2;
+        let playback_samples = (u64::from(output_rate) * u64::from(playback_ms) / 1000) as usize;
+        let playback_blocks = playback_samples.div_ceil(BLOCK).max(min_playback_blocks);
         Self {
             capture: ArrayQueue::new(capacity(input_rate)),
             rendered: ArrayQueue::new(capacity(output_rate)),
-            // Half a second: bounds the delay between a parent write and sound.
-            playback: ArrayQueue::new((output_rate as usize / 2).div_ceil(BLOCK)),
+            playback: ArrayQueue::new(playback_blocks),
             queued: AtomicU32::new(0),
             epoch: AtomicU64::new(0),
             failure: Failure::default(),

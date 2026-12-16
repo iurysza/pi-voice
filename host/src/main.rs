@@ -1,5 +1,5 @@
 //! pi-voice-host: stdin 24 kHz mono s16le → speaker; default mic → AEC/NS/AGC → stdout
-//! 24 kHz mono s16le. Diagnostics are JSON lines on stderr. Optional control fd for flush.
+//! 16 kHz or 24 kHz mono s16le. Diagnostics are JSON lines on stderr. Optional control fd for flush.
 //! See README.md.
 
 mod buffers;
@@ -21,7 +21,10 @@ use std::time::Duration;
 use std::time::Instant;
 
 use buffers::Buffers;
+use buffers::DEFAULT_PLAYBACK_MS;
 use playout::Playout;
+use processing::CAPTURE_RATE_16K;
+use processing::CAPTURE_RATE_24K;
 use processing::Processor;
 use serde_json::json;
 
@@ -38,19 +41,90 @@ fn fail(message: &str) -> ExitCode {
     ExitCode::from(1)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Version,
+    ListDevices,
+    Run(RunConfig),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RunConfig {
+    control_fd: Option<i32>,
+    capture_rate: u32,
+    max_playout_ms: Option<u32>,
+}
+
+fn parse_args(args: &[String]) -> Result<Command, String> {
+    if args.len() == 1 {
+        match args[0].as_str() {
+            "--version" => return Ok(Command::Version),
+            "--list-devices" => return Ok(Command::ListDevices),
+            _ => {}
+        }
+    }
+    let mut config = RunConfig {
+        control_fd: None,
+        capture_rate: CAPTURE_RATE_24K,
+        max_playout_ms: None,
+    };
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--control-fd" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "missing value for --control-fd".to_string())?;
+                match value.parse::<i32>() {
+                    Ok(fd) if fd > 2 => config.control_fd = Some(fd),
+                    _ => return Err(format!("invalid --control-fd {value}")),
+                }
+                index += 2;
+            }
+            "--capture-rate" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "missing value for --capture-rate".to_string())?;
+                match value.parse::<u32>() {
+                    Ok(rate) if rate == CAPTURE_RATE_16K || rate == CAPTURE_RATE_24K => {
+                        config.capture_rate = rate;
+                    }
+                    _ => {
+                        return Err(format!(
+                            "invalid --capture-rate {value} (expected 16000 or 24000)"
+                        ));
+                    }
+                }
+                index += 2;
+            }
+            "--max-playout-ms" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "missing value for --max-playout-ms".to_string())?;
+                match value.parse::<u32>() {
+                    Ok(ms) if (40..=10_000).contains(&ms) => config.max_playout_ms = Some(ms),
+                    _ => {
+                        return Err(format!(
+                            "invalid --max-playout-ms {value} (expected 40..=10000)"
+                        ));
+                    }
+                }
+                index += 2;
+            }
+            _ => return Err(format!("unknown arguments: {}", args.join(" "))),
+        }
+    }
+    Ok(Command::Run(config))
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
-        ["--version"] => {
+    match parse_args(&args) {
+        Ok(Command::Version) => {
             println!("{}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        ["--list-devices"] => {
+        Ok(Command::ListDevices) => {
             let info = devices::list();
             println!(
                 "{}",
@@ -61,12 +135,8 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
-        [] => run(None),
-        ["--control-fd", fd] => match fd.parse::<i32>() {
-            Ok(fd) if fd > 2 => run(Some(fd)),
-            _ => fail(&format!("invalid --control-fd {fd}")),
-        },
-        _ => fail(&format!("unknown arguments: {}", args.join(" "))),
+        Ok(Command::Run(config)) => run(config),
+        Err(message) => fail(&message),
     }
 }
 
@@ -95,18 +165,29 @@ impl Shared {
     }
 }
 
-fn run(control_fd: Option<i32>) -> ExitCode {
+fn run(config: RunConfig) -> ExitCode {
     let echo_cancel = std::env::var_os("PI_VOICE_HOST_NO_AEC").is_none();
-    let (devices, buffers) = match devices::open(|i, o| Arc::new(Buffers::new(i, o))) {
-        Ok(opened) => opened,
-        Err(message) => return fail(&message),
-    };
+    let playback_queue_ms = config.max_playout_ms.unwrap_or(DEFAULT_PLAYBACK_MS);
+    let (devices, buffers) =
+        match devices::open(|i, o| Arc::new(Buffers::with_playback_ms(i, o, playback_queue_ms))) {
+            Ok(opened) => opened,
+            Err(message) => return fail(&message),
+        };
     let (input_rate, output_rate) = (devices.input_rate, devices.output_rate);
-    let mut processor = match Processor::new(input_rate, output_rate, echo_cancel) {
+    let mut processor = match Processor::with_capture_rate(
+        input_rate,
+        output_rate,
+        config.capture_rate,
+        echo_cancel,
+    ) {
         Ok(p) => p,
         Err(message) => return fail(message),
     };
-    let playout = match Playout::new(buffers.clone(), output_rate) {
+    let playout = match Playout::with_max_playout_ms(
+        buffers.clone(),
+        output_rate,
+        config.max_playout_ms,
+    ) {
         Ok(p) => Arc::new(p),
         Err(message) => return fail(&message),
     };
@@ -152,7 +233,7 @@ fn run(control_fd: Option<i32>) -> ExitCode {
         })
     };
 
-    if let Some(fd) = control_fd {
+    if let Some(fd) = config.control_fd {
         // SAFETY: the parent passed this fd for our exclusive use (Contract 2).
         // This thread is its only owner and closes it when done.
         let mut control = unsafe { std::fs::File::from_raw_fd(fd) };
@@ -179,7 +260,13 @@ fn run(control_fd: Option<i32>) -> ExitCode {
         });
     }
 
-    event(json!({"event": "ready", "inputRate": input_rate, "outputRate": output_rate}));
+    event(json!({
+        "event": "ready",
+        "inputRate": input_rate,
+        "outputRate": output_rate,
+        "captureRate": config.capture_rate,
+        "maxPlayoutMs": playback_queue_ms,
+    }));
 
     let mut stdout = std::io::stdout().lock();
     let mut wire = Vec::with_capacity(4096);
@@ -230,4 +317,43 @@ fn run(control_fd: Option<i32>) -> ExitCode {
     let _ = feeder.join();
     drop(devices);
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn parses_defaults_and_duplex_flags() {
+        assert_eq!(
+            parse_args(&s(&[])),
+            Ok(Command::Run(RunConfig {
+                control_fd: None,
+                capture_rate: 24_000,
+                max_playout_ms: None,
+            }))
+        );
+        assert_eq!(
+            parse_args(&s(&[
+                "--control-fd",
+                "3",
+                "--capture-rate",
+                "16000",
+                "--max-playout-ms",
+                "250"
+            ])),
+            Ok(Command::Run(RunConfig {
+                control_fd: Some(3),
+                capture_rate: 16_000,
+                max_playout_ms: Some(250),
+            }))
+        );
+        assert!(parse_args(&s(&["--capture-rate", "8000"])).is_err());
+        assert!(parse_args(&s(&["--max-playout-ms", "10"])).is_err());
+        assert!(parse_args(&s(&["--control-fd", "2"])).is_err());
+    }
 }

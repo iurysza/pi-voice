@@ -6,11 +6,7 @@ export type Provider = typeof PROVIDERS[number];
 
 export const ProviderChoice = Schema.Literals(PROVIDERS);
 
-export const GEMINI_BIDI_WS_URL = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
-
 export const GEMINI_INTERACTIONS_WS_URL = 'wss://generativelanguage.googleapis.com/v1beta/interactions/live';
-
-export type GeminiProtocol = 'bidi' | 'interactions';
 
 export type ModelPreset = {
   readonly id: string;
@@ -24,9 +20,8 @@ export const OPENAI_MODELS: readonly ModelPreset[] = [
 ];
 
 export const GEMINI_MODELS: readonly ModelPreset[] = [
-  { id: 'gemini-live-duplex-1', label: 'Gemini Live Duplex 1', description: 'full-duplex live voice (default, Interactions API)' },
-  { id: 'gemini-live-1', label: 'Gemini Live 1', description: 'turn-based live voice (70+ languages, Bidi API)' },
-  { id: 'gemini-4-live', label: 'Gemini 4 Live', description: 'previous-gen turn-based live voice (Bidi API)' },
+  { id: 'gemini-live-duplex-1', label: 'Gemini Live Duplex 1', description: 'full-duplex live voice (default, Live Interactions API)' },
+  { id: 'gemini-live-1', label: 'Gemini Live 1', description: 'turn-based live voice (70+ languages, Live Interactions API)' },
 ];
 
 export const OPENAI_VOICES = ['alloy', 'ash', 'ballad', 'coral', 'echo', 'sage', 'shimmer', 'verse', 'marin', 'cedar'] as const;
@@ -78,22 +73,12 @@ export const PROVIDER_PROFILES: Readonly<Record<Provider, ProviderProfile>> = {
   },
 };
 
-/** Duplex models require the Live Interactions API; turn-based Gemini models default to BidiGenerateContent. */
-export function geminiProtocol(model: string, wsUrl?: string): GeminiProtocol {
-  if (wsUrl && /\/interactions\/live(?:$|\?)/i.test(wsUrl)) return 'interactions';
-  const normalized = model.trim().replace(/^models\//, '');
-
-  return /^gemini-live-duplex\b/i.test(normalized) ? 'interactions' : 'bidi';
-}
-
 export function isGeminiDuplexModel(model: string): boolean {
   return /^gemini-live-duplex\b/i.test(model.trim().replace(/^models\//, ''));
 }
 
-export function providerWsUrl(provider: Provider, model: string): string {
-  if (provider === 'openai') return PROVIDER_PROFILES.openai.wsUrl;
-
-  return geminiProtocol(model) === 'interactions' ? GEMINI_INTERACTIONS_WS_URL : GEMINI_BIDI_WS_URL;
+export function providerWsUrl(provider: Provider, _model?: string): string {
+  return provider === 'openai' ? PROVIDER_PROFILES.openai.wsUrl : GEMINI_INTERACTIONS_WS_URL;
 }
 
 export function isProvider(value: unknown): value is Provider {
@@ -140,7 +125,7 @@ export function voiceFor(provider: Provider, voice: string): { readonly voice: s
 }
 
 /** Model to request. A model that obviously belongs to the other provider falls back to this provider's default. */
-export function modelFor(provider: Provider, model: string | undefined): { readonly model: string; readonly foreign: boolean } {
+export function modelFor(provider: Provider, model: string | undefined): { readonly model: string; readonly foreign: boolean; readonly migratedFrom?: string } {
   const trimmed = model?.trim().replace(/^models\//, '') ?? '';
   const profile = PROVIDER_PROFILES[provider];
 
@@ -148,6 +133,10 @@ export function modelFor(provider: Provider, model: string | undefined): { reado
   const gemini = /^gemini/i.test(trimmed);
 
   if (provider === 'gemini' ? !gemini : gemini) return { model: profile.defaultModel, foreign: true };
+
+  if (provider === 'gemini' && /^gemini-4-live$/i.test(trimmed)) {
+    return { model: 'gemini-live-1', foreign: false, migratedFrom: trimmed };
+  }
 
   return { model: trimmed, foreign: false };
 }

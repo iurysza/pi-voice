@@ -1,6 +1,7 @@
 import { Effect, Option } from 'effect';
 import { ActionMenu, type ActionItem } from './action-menu.ts';
 import { OVERLAY_FOOTER, PromptOverlay, presentOverlay, type OverlayUi } from './overlay.ts';
+import { ECHO_GUARD_MODES, type EchoGuardMode } from './domain.ts';
 import {
   AUDIO_HOSTS,
   DEFAULT_SETTINGS_PATH,
@@ -13,11 +14,12 @@ import {
   saveVoicePreferences,
   resolveSession,
   type ProviderSetting,
+  type ThinkingLevel,
   type VoiceSettings,
 } from './settings.ts';
 import { PROVIDER_PROFILES } from './providers.ts';
 import { resolveAudioHost } from './media.ts';
-import { effectiveLiveInstructions, storedLiveInstructions } from './prompt.ts';
+import { effectiveLiveInstructions, storedLiveInstructions, type DuplexStyle } from './prompt.ts';
 
 export const VOICE_STYLES = [
   { label: 'Natural', instructions: '' },
@@ -129,7 +131,10 @@ type Draft = {
   vadThreshold: number;
   vadSilenceDurationMs: number;
   interruptResponse: boolean;
-  halfDuplex: boolean;
+  echoGuard: EchoGuardMode;
+  thinkingLevel: ThinkingLevel;
+  googleSearch: boolean;
+  duplexStyle: DuplexStyle;
   playbackPaddingMs: number;
   showBackendMessages: boolean;
   showStatusLine: boolean;
@@ -148,7 +153,10 @@ function draftFrom(settings: VoiceSettings): Draft {
     vadThreshold: settings.vadThreshold,
     vadSilenceDurationMs: settings.vadSilenceDurationMs,
     interruptResponse: settings.interruptResponse,
-    halfDuplex: settings.halfDuplex,
+    echoGuard: settings.echoGuard,
+    thinkingLevel: settings.thinkingLevel,
+    googleSearch: settings.googleSearch,
+    duplexStyle: settings.duplexStyle,
     playbackPaddingMs: settings.playbackPaddingMs,
     showBackendMessages: settings.showBackendMessages,
     showStatusLine: settings.showStatusLine,
@@ -184,7 +192,10 @@ function sessionFieldsChanged(draft: Draft, original: Draft): boolean {
     || draft.vadThreshold !== original.vadThreshold
     || draft.vadSilenceDurationMs !== original.vadSilenceDurationMs
     || draft.interruptResponse !== original.interruptResponse
-    || draft.halfDuplex !== original.halfDuplex
+    || draft.echoGuard !== original.echoGuard
+    || draft.thinkingLevel !== original.thinkingLevel
+    || draft.googleSearch !== original.googleSearch
+    || draft.duplexStyle !== original.duplexStyle
     || draft.playbackPaddingMs !== original.playbackPaddingMs
     || draft.audioHost !== original.audioHost
     || draft.showStrip !== original.showStrip;
@@ -230,7 +241,7 @@ export async function showVoiceSettings(
       { key: 'h', label: 'Speech threshold', description: draft.vadThreshold.toFixed(2), value: 'threshold' },
       { key: 'p', label: 'Pause before replying', description: `${draft.vadSilenceDurationMs} ms`, value: 'silence' },
       { key: 'b', label: 'Allow interruptions', description: onOff(draft.interruptResponse), value: 'interrupt' },
-      { key: 'e', label: 'Echo guard (half-duplex)', description: onOff(draft.halfDuplex), value: 'echo' },
+      { key: 'e', label: 'Echo guard (half-duplex)', description: titleCase(draft.echoGuard), value: 'echo' },
       { key: 'd', label: 'Playback padding', description: `${draft.playbackPaddingMs} ms`, value: 'padding' },
       { key: 'r', label: 'Show Pi → voice messages', description: onOff(draft.showBackendMessages), value: 'backend' },
       { key: 'l', label: 'Show status line', description: onOff(draft.showStatusLine), value: 'statusLine' },
@@ -249,7 +260,7 @@ export async function showVoiceSettings(
     }
 
     if (action === 'echo') {
-      draft.halfDuplex = !draft.halfDuplex;
+      draft.echoGuard = ECHO_GUARD_MODES[(ECHO_GUARD_MODES.indexOf(draft.echoGuard) + 1) % ECHO_GUARD_MODES.length]!;
       continue;
     }
 

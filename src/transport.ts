@@ -197,11 +197,11 @@ export function createWebsocketTransport(options: {
 
   const transport: Transport = {
     kind: 'websocket',
-    async start() {
+    async start(session) {
       const input: { instructions: string; voice: string; model: string; turnDetection?: TurnDetectionSettings } = {
-        instructions: options.instructions,
-        voice: options.voice,
-        model: options.model,
+        instructions: session.instructions || options.instructions,
+        voice: session.voice || options.voice,
+        model: session.model || options.model,
       };
 
       if (options.turnDetection) input.turnDetection = options.turnDetection;

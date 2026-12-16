@@ -5,6 +5,7 @@ import { delegationContentForModel, displayedReply, parseDelegation, voiceReply,
 import { createFooterSlotRegistration } from '../src/footer-slot.ts';
 import { subscribeVoiceMenu } from '../src/menu-contribution.ts';
 import { voiceInstructions } from '../src/prompt.ts';
+import { sessionCarryover, withCarryover } from '../src/context-carryover.ts';
 import { showVoiceMenu } from '../src/voice-menu.ts';
 import { showVoiceSettings } from '../src/voice-settings-panel.ts';
 import { loadSettings, readMuteShortcutSync, resolveSession, saveVoiceProvider, type VoiceSettings } from '../src/settings.ts';
@@ -214,7 +215,8 @@ export default function voiceExtension(pi: ExtensionAPI, dependencies: VoiceDepe
     for (const diagnostic of loaded.diagnostics) ctx.ui.notify(diagnostic, 'warning');
     const settings = loaded.settings;
     applyRuntimeSettings(settings);
-    const instructions = voiceInstructions(settings.voiceInstructions, settings.liveInstructions);
+    // Read the branch at each start so a restart or retry carries the latest turns.
+    const instructions = withCarryover(voiceInstructions(settings.voiceInstructions, settings.liveInstructions), sessionCarryover(ctx));
     const fake = dependencies.fake === true || process.env.PI_VOICE_TRANSPORT === 'fake' || Boolean(dependencies.media && dependencies.transport);
     const session = resolveSession(settings, providerOverride ?? lastProvider);
     lastProvider = providerOverride ?? lastProvider;

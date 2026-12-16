@@ -7,7 +7,7 @@ import { EventEmitter } from 'node:events';
 import type { ExtensionAPI, MessageRenderer } from '@earendil-works/pi-coding-agent';
 import { Option, Redacted, Schema } from 'effect';
 import { createFakeMedia } from '../src/media.ts';
-import { createFakeTransport } from '../src/transport.ts';
+import { createFakeTransport, type HeaderSocket } from '../src/transport.ts';
 import voiceExtension from '../extensions/voice.ts';
 import { STATUS_GLYPH } from '../src/domain.ts';
 import { CLOSE, DELEGATION_CUSTOM_TYPE, wrapDelegation } from '../src/delegation.ts';
@@ -628,4 +628,154 @@ test('message_end hides the voice_result block in the transcript', async () => {
   assert.equal(replaced.value.message.content[0]?.text, 'spoken');
   const [untouched] = await pi.invoke('message_end', { type: 'message_end', message: { role: 'user', content: 'hi' } }, pi.ctx);
   assert.equal(untouched, undefined);
+});
+
+function scriptedSocket() {
+  const sent: string[] = [];
+  const listeners = new Map<string, (value?: unknown, extra?: unknown) => void>();
+
+  const socket: HeaderSocket = {
+    send(data) { sent.push(data); },
+    close() {},
+    on(event, listener) { listeners.set(event, listener); },
+  };
+
+  return {
+    socket,
+    sent,
+    fire: (event: string, value?: unknown, extra?: unknown) => listeners.get(event)?.(value, extra),
+  };
+}
+
+test('OpenAI Realtime startup seeds the last 3 Pi session turns in session.update without triggering a response', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-openai-carryover-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const settingsPath = path.join(root, 'settings.json');
+  fs.writeFileSync(settingsPath, JSON.stringify({ provider: 'openai', showStrip: false }));
+
+  const pi = fakePi();
+
+  const branch = [
+    { type: 'message', message: { role: 'user', content: 'Turn 1: old topic alpha' } },
+    { type: 'message', message: { role: 'assistant', content: [{ type: 'text', text: 'Reply 1: old answer alpha' }] } },
+    { type: 'message', message: { role: 'user', content: 'Turn 2: codename Cobalt' } },
+    { type: 'message', message: { role: 'assistant', content: [{ type: 'text', text: 'Reply 2: tracking Cobalt' }] } },
+    { type: 'message', message: { role: 'user', content: 'Turn 3: check parser.ts' } },
+    { type: 'message', message: { role: 'assistant', content: [{ type: 'text', text: 'Reply 3: parser.ts is clean' }] } },
+    { type: 'message', message: { role: 'user', content: 'Turn 4: port 8443' } },
+    { type: 'message', message: { role: 'assistant', content: [{ type: 'text', text: 'Reply 4: listening on 8443' }] } },
+  ];
+
+  Object.assign(pi.ctx.sessionManager, { getBranch: () => branch });
+
+  const media = createFakeMedia();
+  const sockets: Array<ReturnType<typeof scriptedSocket>> = [];
+  voiceExtension(pi.api, {
+    media,
+    apiKey: Redacted.make('sk-test'),
+    settingsPath,
+    createSocket: () => {
+      const next = scriptedSocket();
+      sockets.push(next);
+
+      return next.socket;
+    },
+  });
+
+  await pi.commands.get('voice')?.handler('start openai', pi.ctx);
+  assert.equal(sockets.length, 1);
+  sockets[0]?.fire('open');
+  assert.equal(sockets[0]?.sent.length, 1);
+  const frame = JSON.parse(sockets[0]?.sent[0] ?? '{}') as { type?: string; session?: { instructions?: string } };
+  assert.equal(frame.type, 'session.update');
+  const instructions = frame.session?.instructions ?? '';
+  assert.doesNotMatch(instructions, /old topic alpha|old answer alpha/);
+  assert.match(instructions, /User: Turn 2: codename Cobalt/);
+  assert.match(instructions, /Assistant: Reply 2: tracking Cobalt/);
+  assert.match(instructions, /User: Turn 3: check parser\.ts/);
+  assert.match(instructions, /Assistant: Reply 3: parser\.ts is clean/);
+  assert.match(instructions, /User: Turn 4: port 8443/);
+  assert.match(instructions, /Assistant: Reply 4: listening on 8443/);
+  assert.equal(sockets[0]?.sent.some(raw => raw.includes('response.create')), false);
+
+  await pi.commands.get('voice')?.handler('stop', pi.ctx);
+});
+
+test('Gemini Live startup seeds the last 3 Pi session turns in setup.systemInstruction and refreshes on reconnect', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-gemini-carryover-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const settingsPath = path.join(root, 'settings.json');
+  fs.writeFileSync(settingsPath, JSON.stringify({ provider: 'gemini', showStrip: false }));
+
+  const pi = fakePi();
+
+  const branch: Array<Record<string, unknown>> = [
+    { type: 'message', message: { role: 'user', content: 'Turn 1: codename Saffron' } },
+    { type: 'message', message: { role: 'assistant', content: [{ type: 'text', text: 'Reply 1: noted Saffron' }] } },
+    { type: 'message', message: { role: 'user', content: 'Turn 2: deploy target staging' } },
+    { type: 'message', message: { role: 'assistant', content: [{ type: 'text', text: 'Reply 2: staging ready' }] } },
+    { type: 'message', message: { role: 'user', content: 'Turn 3: timeout 45s' } },
+    { type: 'message', message: { role: 'assistant', content: [{ type: 'text', text: 'Reply 3: timeout set to 45s' }] } },
+  ];
+
+  Object.assign(pi.ctx.sessionManager, { getBranch: () => branch });
+
+  const media = createFakeMedia();
+  const sockets: Array<ReturnType<typeof scriptedSocket>> = [];
+  voiceExtension(pi.api, {
+    media,
+    apiKey: Redacted.make('gm-test'),
+    settingsPath,
+    createSocket: () => {
+      const next = scriptedSocket();
+      sockets.push(next);
+
+      return next.socket;
+    },
+  });
+
+  await pi.commands.get('voice')?.handler('start gemini', pi.ctx);
+  assert.equal(sockets.length, 1);
+  sockets[0]?.fire('open');
+  assert.equal(sockets[0]?.sent.length, 1);
+  const firstSetup = JSON.parse(sockets[0]?.sent[0] ?? '{}') as { setup?: { systemInstruction?: { parts?: Array<{ text?: string }> } } };
+  const firstPrompt = firstSetup.setup?.systemInstruction?.parts?.[0]?.text ?? '';
+  assert.match(firstPrompt, /User: Turn 1: codename Saffron/);
+  assert.match(firstPrompt, /Assistant: Reply 3: timeout set to 45s/);
+  sockets[0]?.fire('message', JSON.stringify({ setupComplete: {} }));
+  assert.equal(sockets[0]?.sent.length, 1);
+
+  await pi.commands.get('voice')?.handler('stop', pi.ctx);
+
+  // Add a 4th turn before starting a fresh voice session; turn 1 must rotate out and turn 4 must appear.
+  branch.push(
+    { type: 'message', message: { role: 'user', content: 'Turn 4: switch to Canary' } },
+    { type: 'message', message: { role: 'assistant', content: [{ type: 'text', text: 'Reply 4: Canary active' }] } },
+  );
+
+  await pi.commands.get('voice')?.handler('start gemini', pi.ctx);
+  assert.equal(sockets.length, 2);
+  sockets[1]?.fire('open');
+  assert.equal(sockets[1]?.sent.length, 1);
+  const secondSetup = JSON.parse(sockets[1]?.sent[0] ?? '{}') as { setup?: { systemInstruction?: { parts?: Array<{ text?: string }> } } };
+  const secondPrompt = secondSetup.setup?.systemInstruction?.parts?.[0]?.text ?? '';
+  assert.doesNotMatch(secondPrompt, /codename Saffron/);
+  assert.match(secondPrompt, /User: Turn 2: deploy target staging/);
+  assert.match(secondPrompt, /User: Turn 4: switch to Canary/);
+  assert.match(secondPrompt, /Assistant: Reply 4: Canary active/);
+
+  await pi.commands.get('voice')?.handler('stop', pi.ctx);
+});
+
+test('voice startup leaves instructions untouched when the Pi session has no turns', async () => {
+  const pi = fakePi();
+  Object.assign(pi.ctx.sessionManager, { getBranch: () => [] });
+  const media = createFakeMedia();
+  const transport = createFakeTransport();
+  voiceExtension(pi.api, { media, transport, fake: true, apiKey: Redacted.make('test-key'), settingsPath: isolatedSettingsPath() });
+  await pi.commands.get('voice')?.handler('start', pi.ctx);
+  const startCall = transport.sent[0] as [string, { instructions: string }] | undefined;
+  assert.equal(startCall?.[0], 'start');
+  assert.equal(startCall?.[1].instructions.includes('<recent_pi_context>'), false);
+  await pi.commands.get('voice')?.handler('stop', pi.ctx);
 });

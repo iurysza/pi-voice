@@ -53,6 +53,7 @@ export default defineConfig({
   overrides: [
     {
       files: [
+        "src/context-carryover.ts",
         "src/delegation-renderer.ts",
         "src/delegation.ts",
         "src/domain.ts",

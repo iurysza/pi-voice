@@ -12,6 +12,91 @@ export const METER_FLOOR = 0.02;
 
 export const METER_FULL_SCALE = 0.5;
 
+export type WaveformLevel = 0 | 1 | 2 | 3;
+
+export type WaveformDirection = 'ltr' | 'rtl';
+
+export interface BrailleCell {
+  readonly glyph: string;
+  readonly active: boolean;
+}
+
+export const BRAILLE_QUIET_GLYPH = '\u2824';
+
+export const DUPLEX_BRIDGE_IDLE = '·';
+
+export const DUPLEX_BRIDGE_ACTIVE = '⇄';
+
+const BRAILLE_BASE = 0x2800;
+
+// Mirrored center-axis Braille column masks (left: dots 1,2,3,7; right: dots 4,5,6,8):
+// level 0 -> row 2 (⠤), level 1 -> rows 1..2 (⠶), level 2 -> rows 1..3 (⣶), level 3 -> rows 0..3 (⣿).
+const BRAILLE_LEFT_MASK: readonly [number, number, number, number] = [0x04, 0x06, 0x46, 0x47];
+
+const BRAILLE_RIGHT_MASK: readonly [number, number, number, number] = [0x20, 0x30, 0xb0, 0xb8];
+
+export function quantizeWaveformLevel(value: number): WaveformLevel {
+  const clamped = Number.isFinite(value) ? Math.min(255, Math.max(0, Math.round(value))) : 0;
+
+  if (clamped === 0) return 0;
+
+  if (clamped <= 85) return 1;
+
+  if (clamped <= 170) return 2;
+
+  return 3;
+}
+
+export function brailleWaveformGlyph(left: WaveformLevel, right: WaveformLevel): string {
+  return String.fromCodePoint(BRAILLE_BASE | BRAILLE_LEFT_MASK[left] | BRAILLE_RIGHT_MASK[right]);
+}
+
+export function buildBrailleWaveform(
+  samples: readonly number[],
+  cellCount: number,
+  flat = false,
+  direction: WaveformDirection = 'ltr',
+): readonly BrailleCell[] {
+  const count = Math.max(0, Math.floor(cellCount));
+
+  if (count === 0) return [];
+
+  if (flat) {
+    return Array.from({ length: count }, () => ({ glyph: BRAILLE_QUIET_GLYPH, active: false }));
+  }
+
+  const sampleCount = count * 2;
+  const tail = samples.slice(-sampleCount);
+  const padded = [...Array<number>(sampleCount - tail.length).fill(0), ...tail];
+  const ordered = direction === 'rtl' ? [...padded].reverse() : padded;
+  const cells: BrailleCell[] = [];
+
+  for (let index = 0; index < count; index += 1) {
+    const left = quantizeWaveformLevel(ordered[index * 2] ?? 0);
+    const right = quantizeWaveformLevel(ordered[index * 2 + 1] ?? 0);
+
+    cells.push({
+      glyph: brailleWaveformGlyph(left, right),
+      active: left > 0 || right > 0,
+    });
+  }
+
+  return cells;
+}
+
+export function isDuplexOverlap(
+  micHistory: readonly number[],
+  speakerHistory: readonly number[],
+  micActive: boolean,
+): boolean {
+  if (!micActive) return false;
+
+  const latestMic = micHistory.at(-1) ?? 0;
+  const latestSpeaker = speakerHistory.at(-1) ?? 0;
+
+  return quantizeWaveformLevel(latestMic) > 0 && quantizeWaveformLevel(latestSpeaker) > 0;
+}
+
 export interface AudioLevels {
   readonly micHistory: readonly number[];
   readonly speakerHistory: readonly number[];

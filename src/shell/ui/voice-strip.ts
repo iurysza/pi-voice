@@ -1,5 +1,12 @@
 import { sliceByColumn, stripTerminalSequences, truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
-import type { VoiceStripView } from '../../core/view-model.ts';
+import {
+  DUPLEX_BRIDGE_ACTIVE,
+  DUPLEX_BRIDGE_IDLE,
+  buildBrailleWaveform,
+  isDuplexOverlap,
+  type BrailleCell,
+  type VoiceStripView,
+} from '../../core/view-model.ts';
 
 export interface ThemeLike {
   fg(color: string, text: string): string;
@@ -14,13 +21,11 @@ export type WidgetFactory = (tui: Tui, theme: ThemeLike) => StripComponent;
 
 const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const;
 
-const BARS = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'] as const;
-
 const FRAME_MS = 100;
 
-const RESERVED = 14;
+const MAX_WAVE_CELLS = 6;
 
-const MAX_METER = 6;
+const MIN_WAVE_CELLS = 2;
 
 const RED = 'error';
 
@@ -29,8 +34,6 @@ const CYAN = 'accent';
 const GREEN = 'success';
 
 const YELLOW = 'warning';
-
-const MAGENTA = 'syntaxKeyword';
 
 const GREY = 'dim';
 
@@ -78,18 +81,96 @@ function marker(model: VoiceStripView, nowMs: number, theme: ThemeLike): string 
   return live ? theme.bold(theme.fg(RED, '●')) : theme.fg(GREY, '◌');
 }
 
-function meter(samples: readonly number[], width: number, color: string, flat: boolean, theme: ThemeLike): string {
-  const tail = width === 0 ? [] : samples.slice(-width);
-  const padded = [...Array<number>(width - tail.length).fill(0), ...tail];
+interface WaveformLayout {
+  readonly indent: string;
+  readonly leftLabel: 'you' | 'muted' | 'mute_icon' | 'none';
+  readonly rightLabel: 'pi' | 'none';
+  readonly bridgePad: string;
+  readonly cells: number;
+}
 
-  return padded
-    .map(intensity => {
-      const clamped = Math.min(255, Math.max(0, Math.round(intensity)));
-      const height = flat ? 0 : Math.ceil((clamped * 7) / 255);
+function chooseWaveformLayout(width: number, micMuted: boolean): WaveformLayout {
+  const maxWidth = Math.max(0, width - 1);
 
-      return theme.fg(height === 0 ? GREY : color, BARS[height] ?? BARS[0]);
-    })
+  const wideOverhead = micMuted ? 19 : 15;
+  const wideCells = Math.min(MAX_WAVE_CELLS, Math.floor((maxWidth - wideOverhead) / 2));
+
+  if (wideCells >= 3) {
+    return {
+      indent: '   ',
+      leftLabel: micMuted ? 'muted' : 'you',
+      rightLabel: 'pi',
+      bridgePad: '  ',
+      cells: wideCells,
+    };
+  }
+
+  const compactOverhead = micMuted ? 9 : 11;
+  const compactCells = Math.min(MAX_WAVE_CELLS, Math.floor((maxWidth - compactOverhead) / 2));
+
+  if (compactCells >= MIN_WAVE_CELLS) {
+    return {
+      indent: ' ',
+      leftLabel: micMuted ? 'mute_icon' : 'you',
+      rightLabel: 'pi',
+      bridgePad: ' ',
+      cells: compactCells,
+    };
+  }
+
+  const bareOverhead = micMuted ? 6 : 4;
+  const bareCells = Math.min(MAX_WAVE_CELLS, Math.floor((maxWidth - bareOverhead) / 2));
+
+  if (bareCells >= 1) {
+    return {
+      indent: ' ',
+      leftLabel: micMuted ? 'mute_icon' : 'none',
+      rightLabel: 'none',
+      bridgePad: ' ',
+      cells: bareCells,
+    };
+  }
+
+  const tightCells = Math.max(0, Math.min(MIN_WAVE_CELLS, Math.floor((width - 1) / 2)));
+
+  return {
+    indent: '',
+    leftLabel: 'none',
+    rightLabel: 'none',
+    bridgePad: '',
+    cells: tightCells,
+  };
+}
+
+function renderBrailleCells(
+  cells: readonly BrailleCell[],
+  activeColor: string,
+  theme: ThemeLike,
+): string {
+  return cells
+    .map(cell => theme.fg(cell.active ? activeColor : GREY, cell.glyph))
     .join('');
+}
+
+function renderLeftLabel(kind: WaveformLayout['leftLabel'], theme: ThemeLike): string {
+  switch (kind) {
+    case 'you':
+      return theme.fg(GREY, 'you ');
+    case 'muted':
+      return `${theme.fg(YELLOW, '⊘')}${theme.fg(GREY, ' muted ')}`;
+    case 'mute_icon':
+      return `${theme.fg(YELLOW, '⊘')} `;
+    case 'none':
+      return '';
+  }
+}
+
+function renderBridge(overlap: boolean, pad: string, theme: ThemeLike): string {
+  const glyph = overlap
+    ? theme.bold(theme.fg(CYAN, DUPLEX_BRIDGE_ACTIVE))
+    : theme.fg(GREY, DUPLEX_BRIDGE_IDLE);
+
+  return `${pad}${glyph}${pad}`;
 }
 
 export function renderVoiceStrip(model: VoiceStripView, width: number, nowMs: number, theme: ThemeLike): string[] {
@@ -160,10 +241,16 @@ export function renderVoiceStrip(model: VoiceStripView, width: number, nowMs: nu
   const pad = ' '.repeat(Math.max(0, available - statusWidth - controlsWidth));
   const row1 = ` ${status}${pad}${theme.fg(GREY, controls)}`;
 
-  const meterWidth = Math.min(MAX_METER, Math.floor(Math.max(0, available - RESERVED) / 2));
+  const micFlat = !model.animations || model.micMuted || !model.micLive;
+  const speakerFlat = !model.animations;
+  const overlap = model.animations && isDuplexOverlap(model.micHistory, model.speakerHistory, model.micLive && !model.micMuted);
+  const layout = chooseWaveformLayout(width, model.micMuted);
+  const micWave = renderBrailleCells(buildBrailleWaveform(model.micHistory, layout.cells, micFlat, 'ltr'), CYAN, theme);
+  const speakerWave = renderBrailleCells(buildBrailleWaveform(model.speakerHistory, layout.cells, speakerFlat, 'rtl'), GREEN, theme);
+  const rightLabel = layout.rightLabel === 'pi' ? theme.fg(GREY, ' pi') : '';
 
-  let row2 = ` ${theme.fg(GREY, '  mic ')}${meter(model.micHistory, meterWidth, CYAN, model.micMuted || !model.micLive, theme)}`
-    + `${theme.fg(GREY, '  pi ')}${meter(model.speakerHistory, meterWidth, MAGENTA, false, theme)}`;
+  let row2 = `${layout.indent}${renderLeftLabel(layout.leftLabel, theme)}${micWave}`
+    + `${renderBridge(overlap, layout.bridgePad, theme)}${speakerWave}${rightLabel}`;
 
   const rightMeta = [model.modeLabel, model.costReadout].flatMap(value => value ? [inlineText(value)] : []).join(' · ');
 

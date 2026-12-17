@@ -126,12 +126,37 @@ test('duplex gates pure silence after hang tail while live mode flushes on serve
   assert.deepEqual(interrupted.effects, [{ tag: 'flush_playback' }]);
 });
 
-test('cost calculation tracks duplex duration pricing and live token pricing', () => {
+test('cost calculation tracks duplex duration + thinking token pricing and live token pricing', () => {
   const duplexCaps = capabilitiesForMode('duplex');
   const liveCaps = capabilitiesForMode('live');
   assert.equal(duplexCaps.playoutCeilingMs, 240);
   assert.equal(liveCaps.playoutCeilingMs, 500);
 
+  // Duplex pure audio duration ($0.09/min).
   assert.ok(Math.abs(estimateSessionUsd(duplexCaps, { audioSeconds: 120, videoSeconds: 0, thinkingInputTokens: 0, thinkingOutputTokens: 0 }) - 0.18) < 1e-6);
+
+  // Duplex audio ($0.09/min) + video ($0.105/min) + thinking input ($1.50/M) + thinking output ($7.50/M).
+  assert.ok(Math.abs(estimateSessionUsd(duplexCaps, {
+    audioSeconds: 60,
+    videoSeconds: 60,
+    thinkingInputTokens: 100_000,
+    thinkingOutputTokens: 20_000,
+  }) - 0.495) < 1e-6);
+
+  // Monotonic usage accumulation in reduceSession keeps cumulative totals and combined USD accurate.
+  let duplex = startLiveSession('duplex', 1_000);
+  duplex = reduceSession(duplex, { tag: 'usage_updated', audioSeconds: 60, thinkingInputTokens: 10_000, thinkingOutputTokens: 2_000 }, 61_000).state;
+  duplex = reduceSession(duplex, { tag: 'usage_updated', audioSeconds: 50, thinkingInputTokens: 100_000, thinkingOutputTokens: 1_000 }, 62_000).state;
+
+  assert.equal(duplex.tag, 'live');
+
+  if (duplex.tag === 'live') {
+    assert.equal(duplex.usage.audioSeconds, 60);
+    assert.equal(duplex.usage.thinkingInputTokens, 100_000);
+    assert.equal(duplex.usage.thinkingOutputTokens, 2_000);
+    // $0.09 (1m audio) + $0.15 (100k in) + $0.015 (2k out) = $0.255.
+    assert.ok(Math.abs(duplex.usage.estimatedUsd - 0.255) < 1e-6);
+  }
+
   assert.ok(Math.abs(estimateSessionUsd(liveCaps, { audioSeconds: 60, videoSeconds: 0, thinkingInputTokens: 10_000, thinkingOutputTokens: 2_000 }) - 0.011) < 1e-6);
 });

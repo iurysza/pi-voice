@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext, Theme } from '@earendil-works/pi-c
 import { truncateToWidth } from '@earendil-works/pi-tui';
 import { Effect, Redacted } from 'effect';
 import { DELEGATION_CUSTOM_TYPE } from '../src/core/prompt.ts';
-import { capabilitiesForMode, type VoiceMode } from '../src/core/session.ts';
+import { capabilitiesForMode, estimateSessionUsd, type VoiceMode } from '../src/core/session.ts';
 import {
   FOOTER_STATUS_KEY,
   formatDuration,
@@ -218,7 +218,7 @@ export default function voiceExtension(pi: ExtensionAPI, deps: VoiceExtensionDep
     const seconds = Math.max(session.usage.audioSeconds, elapsed);
 
     const usd = session.caps.billingUnit === 'duration'
-      ? Math.max(session.usage.estimatedUsd, (seconds / 60) * 0.09)
+      ? estimateSessionUsd(session.caps, { ...session.usage, audioSeconds: seconds })
       : session.usage.estimatedUsd;
 
     const taskNote = ledger.tag === 'running' ? ` · task ${ledger.taskId}: ${ledger.summary}` : '';

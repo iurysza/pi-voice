@@ -127,11 +127,11 @@ interface WaveformLayout {
   readonly cells: number;
 }
 
-function chooseWaveformLayout(width: number, micMuted: boolean): WaveformLayout {
-  const maxWidth = Math.max(0, width - 1);
+function chooseWaveformLayout(maxWidth: number, micMuted: boolean): WaveformLayout {
+  const budget = Math.max(0, maxWidth);
 
   const wideOverhead = micMuted ? 19 : 15;
-  const wideCells = Math.min(MAX_WAVE_CELLS, Math.floor((maxWidth - wideOverhead) / 2));
+  const wideCells = Math.min(MAX_WAVE_CELLS, Math.floor((budget - wideOverhead) / 2));
 
   if (wideCells >= 3) {
     return {
@@ -144,7 +144,7 @@ function chooseWaveformLayout(width: number, micMuted: boolean): WaveformLayout 
   }
 
   const compactOverhead = micMuted ? 9 : 11;
-  const compactCells = Math.min(MAX_WAVE_CELLS, Math.floor((maxWidth - compactOverhead) / 2));
+  const compactCells = Math.min(MAX_WAVE_CELLS, Math.floor((budget - compactOverhead) / 2));
 
   if (compactCells >= MIN_WAVE_CELLS) {
     return {
@@ -157,7 +157,7 @@ function chooseWaveformLayout(width: number, micMuted: boolean): WaveformLayout 
   }
 
   const bareOverhead = micMuted ? 6 : 4;
-  const bareCells = Math.min(MAX_WAVE_CELLS, Math.floor((maxWidth - bareOverhead) / 2));
+  const bareCells = Math.min(MAX_WAVE_CELLS, Math.floor((budget - bareOverhead) / 2));
 
   if (bareCells >= 1) {
     return {
@@ -169,7 +169,7 @@ function chooseWaveformLayout(width: number, micMuted: boolean): WaveformLayout 
     };
   }
 
-  const tightCells = Math.max(0, Math.min(MIN_WAVE_CELLS, Math.floor((width - 1) / 2)));
+  const tightCells = Math.max(0, Math.min(MIN_WAVE_CELLS, Math.floor((budget - 1) / 2)));
 
   return {
     indent: '',
@@ -178,6 +178,75 @@ function chooseWaveformLayout(width: number, micMuted: boolean): WaveformLayout 
     bridgePad: '',
     cells: tightCells,
   };
+}
+
+const LEFT_LABEL_WIDTH: Readonly<Record<WaveformLayout['leftLabel'], number>> = {
+  you: 4,
+  muted: 8,
+  mute_icon: 2,
+  none: 0,
+};
+
+function waveformWidth(layout: WaveformLayout): number {
+  const leftWidth = LEFT_LABEL_WIDTH[layout.leftLabel];
+  const rightWidth = layout.rightLabel === 'pi' ? 3 : 0;
+
+  return layout.indent.length + leftWidth + layout.cells + (layout.bridgePad.length * 2 + 1) + layout.cells + rightWidth;
+}
+
+function rightMetaCandidates(model: VoiceStripView): readonly string[] {
+  const mode = model.modeLabel ? inlineText(model.modeLabel) : '';
+  const cost = model.costReadout ? inlineText(model.costReadout) : '';
+  const explicitUsd = model.usdReadout ? inlineText(model.usdReadout) : '';
+  const fallbackUsd = cost ? inlineText(cost.split('·').at(-1) ?? '') : '';
+  const usd = explicitUsd || fallbackUsd;
+
+  const full = [mode, cost].filter(Boolean).join(' · ');
+  const candidates: string[] = [];
+
+  for (const candidate of [full, cost, usd]) {
+    if (candidate && !candidates.includes(candidate)) candidates.push(candidate);
+  }
+
+  return candidates;
+}
+
+function chooseRow2Layout(
+  targetRight: number,
+  micMuted: boolean,
+  candidates: readonly string[],
+): { readonly layout: WaveformLayout; readonly rightMeta: string } {
+  const fullLayout = chooseWaveformLayout(targetRight, micMuted);
+  const fullWidth = waveformWidth(fullLayout);
+
+  for (const candidate of candidates) {
+    const metaWidth = visibleWidth(candidate);
+
+    if (fullWidth + 2 + metaWidth <= targetRight) {
+      return { layout: fullLayout, rightMeta: candidate };
+    }
+  }
+
+  const minimalMeta = candidates.at(-1) ?? '';
+
+  if (minimalMeta) {
+    const metaWidth = visibleWidth(minimalMeta);
+
+    for (const gap of [2, 1]) {
+      const waveBudget = targetRight - metaWidth - gap;
+
+      if (waveBudget <= 0) continue;
+
+      const shrunk = chooseWaveformLayout(waveBudget, micMuted);
+      const keepsMuteIndicator = !micMuted || shrunk.leftLabel !== 'none';
+
+      if (shrunk.cells >= 1 && keepsMuteIndicator && waveformWidth(shrunk) + gap + metaWidth <= targetRight) {
+        return { layout: shrunk, rightMeta: minimalMeta };
+      }
+    }
+  }
+
+  return { layout: fullLayout, rightMeta: '' };
 }
 
 function renderBrailleCells(
@@ -226,33 +295,36 @@ export function renderVoiceStrip(model: VoiceStripView, width: number, nowMs: nu
 
   const mute = cleanHint === null
     ? '/voice mute'
-    : `${cleanHint.replaceAll(' + ', '+')} ${model.micMuted ? 'unmute' : 'mute  '}`;
+    : `${cleanHint.replaceAll(' + ', '+')} ${model.micMuted ? 'unmute' : 'mute'}`;
 
-  const fullControls = `${mute}   /voice stop`;
   const canMute = !isError && (!connecting || model.micLive || model.micMuted);
 
   const baseWidth = 6 + 1;
   let statusWidth = baseWidth + visibleWidth(activityPlain);
-  const fullWidth = visibleWidth(fullControls);
+  const muteWidth = visibleWidth(mute);
   let showActivity = activityPlain.length > 0;
 
-  if (canMute && available < statusWidth + fullWidth + 1 && available >= 6 + fullWidth + 2) {
+  if (canMute && available < statusWidth + muteWidth + 1 && available >= baseWidth + muteWidth + 1) {
     showActivity = false;
     statusWidth = baseWidth;
   }
 
-  const controls = canMute && available > statusWidth + fullWidth ? fullControls : '/voice stop';
+  const controls = canMute && available >= statusWidth + muteWidth + 1 ? mute : '';
   const controlsWidth = visibleWidth(controls);
+  const controlGap = controlsWidth > 0 ? 1 : 0;
 
   let status: string;
 
-  if (available < statusWidth + controlsWidth + 1) {
-    const activityBudget = available - baseWidth - controlsWidth - 2;
+  if (available < statusWidth + controlsWidth + controlGap) {
+    const activityBudget = available - baseWidth - controlsWidth - controlGap - 1;
 
     if (showActivity && isError && activityBudget >= 8) {
       const clipped = ` ${clipText(cleanActivity, activityBudget)}`;
       statusWidth = baseWidth + visibleWidth(clipped);
       status = label + markerText + theme.fg(RED, clipped);
+    } else if (available >= baseWidth) {
+      status = label + markerText;
+      statusWidth = baseWidth;
     } else {
       status = theme.fg(GREY, 'voice');
       statusWidth = 5;
@@ -265,7 +337,7 @@ export function renderVoiceStrip(model: VoiceStripView, width: number, nowMs: nu
     status = label + markerText + styledActivity;
 
     if (cleanPill) {
-      const pillBudget = available - statusWidth - controlsWidth - 4;
+      const pillBudget = available - statusWidth - controlsWidth - (controlsWidth > 0 ? 4 : 3);
 
       if (pillBudget >= 10) {
         const clippedPill = clipText(cleanPill, pillBudget);
@@ -276,13 +348,14 @@ export function renderVoiceStrip(model: VoiceStripView, width: number, nowMs: nu
     }
   }
 
-  const pad = ' '.repeat(Math.max(0, available - statusWidth - controlsWidth));
-  const row1 = ` ${status}${pad}${theme.fg(GREY, controls)}`;
+  const pad = controlsWidth > 0 ? ' '.repeat(Math.max(0, available - statusWidth - controlsWidth)) : '';
+  const row1 = controlsWidth > 0 ? ` ${status}${pad}${theme.fg(GREY, controls)}` : ` ${status}`;
 
   const micFlat = !model.animations || model.micMuted || !model.micLive;
   const speakerFlat = !model.animations;
   const overlap = model.animations && isDuplexOverlap(model.micHistory, model.speakerHistory, model.micLive && !model.micMuted);
-  const layout = chooseWaveformLayout(width, model.micMuted);
+  const targetRight = Math.max(0, width - 1);
+  const { layout, rightMeta } = chooseRow2Layout(targetRight, model.micMuted, rightMetaCandidates(model));
   const micWave = renderBrailleCells(buildBrailleWaveform(model.micHistory, layout.cells, micFlat, 'ltr'), CYAN, theme);
   const speakerWave = renderBrailleCells(buildBrailleWaveform(model.speakerHistory, layout.cells, speakerFlat, 'rtl'), GREEN, theme);
   const rightLabel = layout.rightLabel === 'pi' ? theme.fg(GREY, ' pi') : '';
@@ -290,14 +363,11 @@ export function renderVoiceStrip(model: VoiceStripView, width: number, nowMs: nu
   let row2 = `${layout.indent}${renderLeftLabel(layout.leftLabel, theme)}${micWave}`
     + `${renderBridge(overlap, layout.bridgePad, theme)}${speakerWave}${rightLabel}`;
 
-  const rightMeta = [model.modeLabel, model.costReadout].flatMap(value => value ? [inlineText(value)] : []).join(' · ');
-
   if (rightMeta) {
     const leftWidth = visibleWidth(row2);
     const metaWidth = visibleWidth(rightMeta);
-    const targetRight = Math.max(0, width - 1);
 
-    if (leftWidth + 2 + metaWidth <= targetRight) {
+    if (leftWidth + 1 + metaWidth <= targetRight) {
       row2 = `${row2}${' '.repeat(targetRight - leftWidth - metaWidth)}${theme.fg(GREY, rightMeta)}`;
     }
   }

@@ -434,12 +434,17 @@ export function decodeServerMessage(rawJsonText: string): readonly WireEvent[] {
       const videoSeconds = message.usage?.total_audio_video_seconds ?? message.total_audio_video_seconds;
       const thinkingInputTokens = message.usage?.total_input_tokens ?? message.usage?.input_tokens ?? message.total_input_tokens;
 
-      const thinkingOutputTokens = message.usage?.total_thought_tokens
+      const thoughtTokens = message.usage?.total_thought_tokens
         ?? message.usage?.thinking_tokens
-        ?? message.usage?.total_output_tokens
+        ?? message.total_thought_tokens;
+
+      const outputTokens = message.usage?.total_output_tokens
         ?? message.usage?.output_tokens
-        ?? message.total_thought_tokens
         ?? message.total_output_tokens;
+
+      const thinkingOutputTokens = thoughtTokens !== undefined && outputTokens !== undefined
+        ? thoughtTokens + outputTokens
+        : thoughtTokens ?? outputTokens;
 
       const event: {
         tag: 'usage';

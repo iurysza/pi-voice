@@ -103,12 +103,150 @@ test('voice strip renders 2-line captions, task request pill, and live cost safe
   const wide = renderVoiceStrip(view, 96, 103_100, ansiTheme).map(stripTerminalSequences);
   assert.equal(wide.length, 4);
   assert.match(wide[0] ?? '', /Fix tests · 14s/);
+  assert.match(wide[0] ?? '', /alt\+m mute$/);
+  assert.equal((wide[0] ?? '').includes('/voice stop'), false);
   assert.equal((wide[0] ?? '').includes('running vitest'), false);
   assert.match(wide[1] ?? '', /you .*⇄.* pi/);
   assert.match(wide[1] ?? '', /duplex · 1m 42s · \$0\.15/);
+  assert.equal((wide[1] ?? '').includes('tok'), false);
   assert.equal(/[▁▂▃▄▅▆▇█]/.test(wide[1] ?? ''), false);
   assert.match(wide[2] ?? '', /You: Can you run vitest now\?/);
   assert.match(wide[3] ?? '', /Voice: Running vitest now, hang on\./);
+});
+
+test('voice strip omits /voice stop, shows mute hint only when mutable, and keeps USD cost visible across narrow panes', () => {
+  // Duplex with duration + thinking token costs (102s = $0.153 + 2k in = $0.003 + 1k out = $0.0075 -> $0.1635 -> $0.16).
+  let duplex = reduceSession(initialSessionState(), { tag: 'start_requested', mode: 'duplex' }, 1_000).state;
+  duplex = reduceSession(duplex, { tag: 'host_ready' }, 1_050).state;
+  duplex = reduceSession(duplex, { tag: 'interaction_created', interactionId: 'ix_cost' }, 1_100).state;
+  duplex = reduceSession(duplex, {
+    tag: 'usage_updated',
+    audioSeconds: 60,
+    thinkingInputTokens: 2_000,
+    thinkingOutputTokens: 1_000,
+  }, 103_100).state;
+
+  const mutedDuplex = reduceSession(duplex, { tag: 'toggle_mute' }, 103_100).state;
+  const levels = sampleAudioLevels(emptyAudioLevels(), 0.4, 0.3);
+
+  const duplexView = projectVoiceStrip(duplex, initialLedgerState(), initialCaptionState(), levels, {
+    nowMs: 103_100,
+    muteHint: 'alt+m',
+    animations: true,
+  });
+
+  const mutedView = projectVoiceStrip(mutedDuplex, initialLedgerState(), initialCaptionState(), levels, {
+    nowMs: 103_100,
+    muteHint: 'alt+m',
+    animations: true,
+  });
+
+  const fallbackMuteView = projectVoiceStrip(duplex, initialLedgerState(), initialCaptionState(), levels, {
+    nowMs: 103_100,
+    muteHint: null,
+    animations: true,
+  });
+
+  const connectingNoMic = reduceSession(initialSessionState(), { tag: 'start_requested', mode: 'duplex' }, 1_000).state;
+
+  const connectingView = projectVoiceStrip(connectingNoMic, initialLedgerState(), initialCaptionState(), emptyAudioLevels(), {
+    nowMs: 1_200,
+    muteHint: 'alt+m',
+    animations: true,
+  });
+
+  const errored = reduceSession(initialSessionState(), { tag: 'fatal_error', message: 'Network closed' }, 1_000).state;
+
+  const errorView = projectVoiceStrip(errored, initialLedgerState(), initialCaptionState(), emptyAudioLevels(), {
+    nowMs: 1_200,
+    muteHint: 'alt+m',
+    animations: true,
+  });
+
+  assert.ok(duplexView && mutedView && fallbackMuteView && connectingView && errorView);
+  assert.equal(duplexView.costReadout, '1m 42s · $0.16');
+  assert.equal(duplexView.usdReadout, '$0.16');
+
+  // Row 1 never displays /voice stop; shows mute hint only when canMute is true.
+  const row1Live = stripTerminalSequences(renderVoiceStrip(duplexView, 80, 103_100, ansiTheme)[0] ?? '');
+  assert.match(row1Live, /alt\+m mute$/);
+  assert.equal(row1Live.includes('/voice stop'), false);
+
+  const row1Muted = stripTerminalSequences(renderVoiceStrip(mutedView, 80, 103_100, ansiTheme)[0] ?? '');
+  assert.match(row1Muted, /alt\+m unmute$/);
+  assert.equal(row1Muted.includes('/voice stop'), false);
+
+  const row1FallbackMute = stripTerminalSequences(renderVoiceStrip(fallbackMuteView, 80, 103_100, ansiTheme)[0] ?? '');
+  assert.match(row1FallbackMute, /\/voice mute$/);
+  assert.equal(row1FallbackMute.includes('/voice stop'), false);
+
+  const row1Connecting = stripTerminalSequences(renderVoiceStrip(connectingView, 80, 1_200, ansiTheme)[0] ?? '');
+  assert.equal(row1Connecting.includes('/voice stop'), false);
+  assert.equal(row1Connecting.includes('alt+m'), false);
+  assert.match(row1Connecting, /connecting$/);
+
+  const row1Error = stripTerminalSequences(renderVoiceStrip(errorView, 80, 1_200, ansiTheme)[0] ?? '');
+  assert.equal(row1Error.includes('/voice stop'), false);
+  assert.equal(row1Error.includes('alt+m'), false);
+  assert.match(row1Error, /error: Network closed$/);
+
+  // Row 2 degrades right-side metadata in steps without token counts and shrinks waveform before dropping $0.16.
+  const row2At120 = stripTerminalSequences(renderVoiceStrip(duplexView, 120, 103_100, ansiTheme)[1] ?? '');
+  const row2At80 = stripTerminalSequences(renderVoiceStrip(duplexView, 80, 103_100, ansiTheme)[1] ?? '');
+  const row2At60 = stripTerminalSequences(renderVoiceStrip(duplexView, 60, 103_100, ansiTheme)[1] ?? '');
+  const row2At45 = stripTerminalSequences(renderVoiceStrip(duplexView, 45, 103_100, ansiTheme)[1] ?? '');
+  const row2At30 = stripTerminalSequences(renderVoiceStrip(duplexView, 30, 103_100, ansiTheme)[1] ?? '');
+  const row2At24 = stripTerminalSequences(renderVoiceStrip(duplexView, 24, 103_100, ansiTheme)[1] ?? '');
+  const row2At20 = stripTerminalSequences(renderVoiceStrip(duplexView, 20, 103_100, ansiTheme)[1] ?? '');
+  const row2At14 = stripTerminalSequences(renderVoiceStrip(duplexView, 14, 103_100, ansiTheme)[1] ?? '');
+
+  assert.match(row2At120, /duplex · 1m 42s · \$0\.16$/);
+  assert.match(row2At80, /duplex · 1m 42s · \$0\.16$/);
+  assert.match(row2At60, /duplex · 1m 42s · \$0\.16$/);
+  assert.match(row2At45, /1m 42s · \$0\.16$/);
+  assert.equal(row2At45.includes('duplex'), false);
+  assert.match(row2At30, /\$0\.16$/);
+  assert.match(row2At24, /\$0\.16$/);
+  assert.match(row2At20, /\$0\.16$/);
+  assert.match(row2At14, /\$0\.16$/);
+
+  for (const row of [row2At120, row2At80, row2At60, row2At45, row2At30, row2At24, row2At20, row2At14]) {
+    assert.equal(row.includes('tok'), false);
+  }
+
+  // Muted narrow panes also preserve $0.16 and the ⊘ mute indicator.
+  for (const width of [60, 45, 30, 24, 20]) {
+    const mutedRow2 = stripTerminalSequences(renderVoiceStrip(mutedView, width, 103_100, ansiTheme)[1] ?? '');
+    assert.match(mutedRow2, /\$0\.16$/);
+    assert.equal(mutedRow2.includes('⊘'), true);
+    assert.equal(mutedRow2.includes('tok'), false);
+  }
+
+  // Live mode uses ~ prefix on USD readout across wide and narrow panes.
+  let live = reduceSession(initialSessionState(), { tag: 'start_requested', mode: 'live' }, 1_000).state;
+  live = reduceSession(live, { tag: 'host_ready' }, 1_050).state;
+  live = reduceSession(live, { tag: 'interaction_created', interactionId: 'ix_live_cost' }, 1_100).state;
+  live = reduceSession(live, { tag: 'usage_updated', thinkingInputTokens: 20_000, thinkingOutputTokens: 10_000 }, 103_100).state;
+
+  const liveCostView = projectVoiceStrip(live, initialLedgerState(), initialCaptionState(), levels, {
+    nowMs: 103_100,
+    muteHint: 'alt+m',
+    animations: true,
+  });
+
+  assert.ok(liveCostView);
+  assert.equal(liveCostView.usdReadout, '~$0.04');
+  assert.match(stripTerminalSequences(renderVoiceStrip(liveCostView, 80, 103_100, ansiTheme)[1] ?? ''), /live · 1m 42s · ~\$0\.04$/);
+  assert.match(stripTerminalSequences(renderVoiceStrip(liveCostView, 24, 103_100, ansiTheme)[1] ?? ''), /~\$0\.04$/);
+
+  // Zero overflow across widths 10..120 for every state.
+  for (let width = 10; width <= 120; width += 1) {
+    assertLinesFit(renderVoiceStrip(duplexView, width, 103_100, ansiTheme), width, 'duplex-cost');
+    assertLinesFit(renderVoiceStrip(mutedView, width, 103_100, ansiTheme), width, 'muted-cost');
+    assertLinesFit(renderVoiceStrip(liveCostView, width, 103_100, ansiTheme), width, 'live-cost');
+    assertLinesFit(renderVoiceStrip(connectingView, width, 1_200, ansiTheme), width, 'connecting-no-stop');
+    assertLinesFit(renderVoiceStrip(errorView, width, 1_200, ansiTheme), width, 'error-no-stop');
+  }
 });
 
 test('formatTaskPill shows only the active request summary across tool steps and blocking prompts', () => {
@@ -432,9 +570,9 @@ test('voice strip never overflows across every width 10..120 and degrades gracef
     assertLinesFit(renderVoiceStrip(mutedView, width, 25_000, ansiTheme), width, 'muted-speaking');
   }
 
-  // Waveform shrinks first while keeping labels around width 24, then drops labels cleanly at width 14 / 10.
+  // Waveform shrinks first while keeping labels and USD cost around width 24, then drops labels cleanly at width 10.
   const row2At24 = stripTerminalSequences(renderVoiceStrip(liveView, 24, 25_000, ansiTheme)[1] ?? '');
-  assert.match(row2At24, /you .{4}  ⇄  .{4} pi/);
+  assert.match(row2At24, /you .{2} ⇄ .{2} pi\s+\$0\.03/);
   assert.equal(row2At24.includes('…'), false);
 
   const row2At10 = stripTerminalSequences(renderVoiceStrip(liveView, 10, 25_000, ansiTheme)[1] ?? '');

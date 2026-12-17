@@ -106,6 +106,24 @@ test('decodeServerMessage parses usage, reconnect, audio, transcripts, tool call
     thinkingOutputTokens: 420,
   }]);
 
+  assert.deepEqual(decodeServerMessage(JSON.stringify({
+    event_type: 'usage_update',
+    usage: { total_input_tokens: 1_200, total_thought_tokens: 0, total_output_tokens: 500 },
+  })), [{
+    tag: 'usage',
+    thinkingInputTokens: 1_200,
+    thinkingOutputTokens: 500,
+  }]);
+
+  assert.deepEqual(decodeServerMessage(JSON.stringify({
+    event_type: 'usage_update',
+    usage: { total_input_tokens: 2_400, total_thought_tokens: 300, total_output_tokens: 200 },
+  })), [{
+    tag: 'usage',
+    thinkingInputTokens: 2_400,
+    thinkingOutputTokens: 500,
+  }]);
+
   assert.deepEqual(decodeServerMessage(JSON.stringify({ event_type: 'interaction.requires_reconnection', reason: 'maintenance' })), [
     { tag: 'requires_reconnection', reason: 'maintenance' },
   ]);

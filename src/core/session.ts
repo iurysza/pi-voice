@@ -58,6 +58,10 @@ export const DUPLEX_AUDIO_USD_PER_MIN = 0.09;
 
 export const DUPLEX_AUDIO_VIDEO_USD_PER_MIN = 0.105;
 
+export const DUPLEX_THINKING_INPUT_USD_PER_TOKEN = 1.50 / 1_000_000;
+
+export const DUPLEX_THINKING_OUTPUT_USD_PER_TOKEN = 7.50 / 1_000_000;
+
 export const LIVE_ESTIMATED_USD_PER_ACTIVE_MIN = 0.023;
 
 export const LIVE_INPUT_USD_PER_TOKEN = 0.0000005;
@@ -79,7 +83,9 @@ export function emptyUsage(): SessionUsage {
 export function estimateSessionUsd(caps: ModeCapabilities, usage: Omit<SessionUsage, 'estimatedUsd'>): number {
   if (caps.billingUnit === 'duration') {
     return (Math.max(0, usage.audioSeconds) / 60) * DUPLEX_AUDIO_USD_PER_MIN
-      + (Math.max(0, usage.videoSeconds) / 60) * DUPLEX_AUDIO_VIDEO_USD_PER_MIN;
+      + (Math.max(0, usage.videoSeconds) / 60) * DUPLEX_AUDIO_VIDEO_USD_PER_MIN
+      + (Math.max(0, usage.thinkingInputTokens) * DUPLEX_THINKING_INPUT_USD_PER_TOKEN)
+      + (Math.max(0, usage.thinkingOutputTokens) * DUPLEX_THINKING_OUTPUT_USD_PER_TOKEN);
   }
 
   if (usage.thinkingInputTokens > 0 || usage.thinkingOutputTokens > 0) {
@@ -328,10 +334,15 @@ export function reduceSession(
 
     case 'usage_updated': {
       if (state.tag !== 'live') return keep(state);
-      const audioSeconds = event.audioSeconds !== undefined ? Math.max(state.usage.audioSeconds, event.audioSeconds) : state.usage.audioSeconds;
-      const videoSeconds = event.videoSeconds !== undefined ? Math.max(state.usage.videoSeconds, event.videoSeconds) : state.usage.videoSeconds;
-      const thinkingInputTokens = event.thinkingInputTokens !== undefined ? Math.max(state.usage.thinkingInputTokens, event.thinkingInputTokens) : state.usage.thinkingInputTokens;
-      const thinkingOutputTokens = event.thinkingOutputTokens !== undefined ? Math.max(state.usage.thinkingOutputTokens, event.thinkingOutputTokens) : state.usage.thinkingOutputTokens;
+
+      const safeMax = (current: number, incoming: number | undefined): number => (
+        incoming !== undefined && Number.isFinite(incoming) ? Math.max(current, Math.max(0, incoming)) : current
+      );
+
+      const audioSeconds = safeMax(state.usage.audioSeconds, event.audioSeconds);
+      const videoSeconds = safeMax(state.usage.videoSeconds, event.videoSeconds);
+      const thinkingInputTokens = safeMax(state.usage.thinkingInputTokens, event.thinkingInputTokens);
+      const thinkingOutputTokens = safeMax(state.usage.thinkingOutputTokens, event.thinkingOutputTokens);
       const estimatedUsd = estimateSessionUsd(state.caps, { audioSeconds, videoSeconds, thinkingInputTokens, thinkingOutputTokens });
 
       return keep({ ...state, usage: { audioSeconds, videoSeconds, thinkingInputTokens, thinkingOutputTokens, estimatedUsd } });

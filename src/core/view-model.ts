@@ -1,5 +1,5 @@
 import { visibleCaptionLines, type CaptionState, type DisplayCaptionLine } from './captions.ts';
-import type { SessionState } from './session.ts';
+import { estimateSessionUsd, type SessionState } from './session.ts';
 import type { TaskLedgerState } from './task-ledger.ts';
 
 export const FOOTER_STATUS_KEY = 'pi-voice';
@@ -256,6 +256,7 @@ export interface VoiceStripView {
   readonly startedAtMs: number;
   readonly taskPill?: string;
   readonly costReadout?: string;
+  readonly usdReadout?: string;
   readonly warning?: string;
   readonly captions: readonly DisplayCaptionLine[];
 }
@@ -336,11 +337,12 @@ export function projectVoiceStrip(
   const trackedSeconds = Math.max(session.usage.audioSeconds, elapsedSeconds);
 
   const estimatedUsd = session.caps.billingUnit === 'duration'
-    ? Math.max(session.usage.estimatedUsd, (trackedSeconds / 60) * 0.09)
+    ? estimateSessionUsd(session.caps, { ...session.usage, audioSeconds: trackedSeconds })
     : session.usage.estimatedUsd;
 
   const costPrefix = session.caps.billingUnit === 'duration' ? '' : '~';
-  const costReadout = `${formatDuration(trackedSeconds)} · ${costPrefix}${formatUsd(estimatedUsd)}`;
+  const usdReadout = `${costPrefix}${formatUsd(estimatedUsd)}`;
+  const costReadout = `${formatDuration(trackedSeconds)} · ${usdReadout}`;
   const taskPill = formatTaskPill(ledger, options.nowMs);
 
   const baseView: VoiceStripView = {
@@ -355,6 +357,7 @@ export function projectVoiceStrip(
     animations: options.animations,
     startedAtMs: session.startedAtMs,
     costReadout,
+    usdReadout,
     captions: visibleCaptionLines(captions, 2),
   };
 

@@ -25,7 +25,7 @@ import {
 import { renderDelegation } from '../src/shell/ui/delegation-renderer.ts';
 import { showVoiceMenu } from '../src/shell/ui/voice-menu.ts';
 import { showVoiceSettings } from '../src/shell/ui/voice-settings-panel.ts';
-import { renderVoiceStrip } from '../src/shell/ui/voice-strip.ts';
+import { inlineText, renderVoiceStrip } from '../src/shell/ui/voice-strip.ts';
 import { runScriptedCustom } from './overlay-driver.ts';
 
 const ESC = '\x1b';
@@ -761,4 +761,65 @@ test('/voice action menu supports 1-key Start Duplex, Start Live, Settings, and 
   const activeLiveFrame = (activeLiveUi.overlayFrames[0] ?? []).map(stripTerminalSequences).join('\n');
   assert.match(activeLiveFrame, /\[m\] Unmute/);
   assert.match(activeLiveFrame, /\[w\] Switch to Duplex/);
+});
+
+test('inlineText and renderVoiceStrip reject and strip C1 controls (0x9b CSI, 0x80..0x9f) and Unicode whitespace', () => {
+  // 8-bit C1 CSI sequences and standalone C1 controls are stripped cleanly.
+  assert.equal(inlineText('hello\u009b31m world\u009b0m'), 'hello world');
+  assert.equal(inlineText('\u009b2Jclear\u009b1;32mscreen'), 'clearscreen');
+  assert.equal(inlineText('lone\u009b'), 'lone');
+  assert.equal(inlineText('a\u0080\u0081\u0084\u0090\u009d\u009fb'), 'ab');
+  assert.equal(inlineText('line1\u0085line2'), 'line1 line2');
+
+  // Non-ASCII Unicode whitespace (NBSP, LS, PS, en/em/ideographic spaces, BOM) is normalized & trimmed.
+  assert.equal(inlineText('\u00a0hello\u00a0world\u00a0'), 'hello world');
+  assert.equal(inlineText('first\u2028second\u2029third'), 'first second third');
+  assert.equal(inlineText('\ufeffalpha\u2003\u200a\u202f\u205f\u3000beta\u1680'), 'alpha beta');
+
+  // Clean strings containing normal non-ASCII punctuation still pass through untouched.
+  assert.equal(inlineText('1m 42s · $0.15'), '1m 42s · $0.15');
+
+  // End-to-end through renderVoiceStrip across activity, pill, warning, and captions.
+  const view = {
+    phase: 'live' as const,
+    modeLabel: 'duplex',
+    activity: 'listening\u009b31m\u2028now',
+    taskPill: '\u00a0Fix\u009b2J\u2029build\u0080',
+    warning: '\ufeffClock\u009b33mdrift\u2028detected\u009f',
+    costReadout: '1m\u00a000s · $0.09',
+    usdReadout: '$0.09',
+    micLive: true,
+    micMuted: false,
+    micHistory: emptyAudioLevels().micHistory,
+    speakerHistory: emptyAudioLevels().speakerHistory,
+    captions: [
+      { source: 'user' as const, text: 'Hello\u009b31m\u2028world\u00a0from\u2029user\u0080\u009f', interim: false },
+      { source: 'model' as const, text: '\u00a0Reply\u0085with\u3000clean\u009b0m spaces\ufeff', interim: false },
+    ],
+    muteHint: 'alt+m',
+    animations: false,
+    startedAtMs: 1_000,
+  };
+
+  const rendered = renderVoiceStrip(view, 100, 2_000, ansiTheme);
+  const plain = rendered.map(stripTerminalSequences);
+
+  assert.equal(plain.length, 5);
+  assert.match(plain[0] ?? '', /listening now/);
+  assert.match(plain[0] ?? '', /\[Fix build\]/);
+  assert.match(plain[2] ?? '', /⚠ Clockdrift detected/);
+  assert.match(plain[3] ?? '', /You: Hello world from user/);
+  assert.match(plain[4] ?? '', /Voice: Reply with clean spaces/);
+
+  for (const line of plain) {
+    for (let i = 0; i < line.length; i += 1) {
+      const code = line.charCodeAt(i);
+      assert.equal(code >= 0x80 && code <= 0x9f, false, `unexpected C1 control 0x${code.toString(16)} in ${JSON.stringify(line)}`);
+      assert.equal(code === 0x00a0 || code === 0x2028 || code === 0x2029 || code === 0x3000 || code === 0xfeff, false);
+    }
+  }
+
+  for (const width of WIDTHS) {
+    assertLinesFit(renderVoiceStrip(view, width, 2_000, ansiTheme), width, 'c1-and-unicode-ws');
+  }
 });

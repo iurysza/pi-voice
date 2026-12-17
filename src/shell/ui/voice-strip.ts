@@ -52,12 +52,26 @@ function plainWidth(value: string): number {
   return isSingleWidthPlain(value) ? value.length : visibleWidth(value);
 }
 
+function isUnicodeWhitespace(code: number): boolean {
+  return (
+    code === 0x00a0
+    || code === 0x1680
+    || (code >= 0x2000 && code <= 0x200a)
+    || code === 0x2028
+    || code === 0x2029
+    || code === 0x202f
+    || code === 0x205f
+    || code === 0x3000
+    || code === 0xfeff
+  );
+}
+
 function isCleanInline(value: string): boolean {
   const len = value.length;
 
   if (len === 0) return true;
 
-  if (value.charCodeAt(0) <= 0x20 || value.charCodeAt(len - 1) <= 0x20) return false;
+  if (value.charCodeAt(0) === 0x20 || value.charCodeAt(len - 1) === 0x20) return false;
 
   let prevSpace = false;
 
@@ -65,6 +79,8 @@ function isCleanInline(value: string): boolean {
     const code = value.charCodeAt(index);
 
     if (code <= 0x1f || code === 0x7f) return false;
+
+    if (code >= 0x80 && (code <= 0x9f || isUnicodeWhitespace(code))) return false;
 
     if (code === 0x20) {
       if (prevSpace) return false;
@@ -77,16 +93,55 @@ function isCleanInline(value: string): boolean {
   return true;
 }
 
-function inlineText(value: string): string {
+export function inlineText(value: string): string {
   if (isCleanInline(value)) return value;
 
-  const withoutAnsi = stripTerminalSequences(value).replace(/[\r\n\t]+/g, ' ');
+  const withoutAnsi = stripTerminalSequences(value);
   let clean = '';
 
   for (let index = 0; index < withoutAnsi.length; index += 1) {
     const code = withoutAnsi.charCodeAt(index);
 
-    if (code > 0x1f && code !== 0x7f) clean += withoutAnsi[index];
+    // Strip 8-bit C1 CSI sequences: 0x9b + parameter bytes (0x30..0x3f) + intermediate (0x20..0x2f) + final (0x40..0x7e).
+    if (code === 0x9b) {
+      let cursor = index + 1;
+
+      while (cursor < withoutAnsi.length) {
+        const param = withoutAnsi.charCodeAt(cursor);
+
+        if (param < 0x30 || param > 0x3f) break;
+        cursor += 1;
+      }
+
+      while (cursor < withoutAnsi.length) {
+        const inter = withoutAnsi.charCodeAt(cursor);
+
+        if (inter < 0x20 || inter > 0x2f) break;
+        cursor += 1;
+      }
+
+      if (cursor < withoutAnsi.length) {
+        const finalByte = withoutAnsi.charCodeAt(cursor);
+
+        if (finalByte >= 0x40 && finalByte <= 0x7e) {
+          index = cursor;
+          continue;
+        }
+      }
+
+      continue;
+    }
+
+    if (code === 0x09 || code === 0x0a || code === 0x0d || code === 0x85 || isUnicodeWhitespace(code)) {
+      clean += ' ';
+      continue;
+    }
+
+    if (code <= 0x1f || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
+      continue;
+    }
+
+    clean += withoutAnsi[index];
   }
 
   return clean.replace(/\s+/g, ' ').trim();

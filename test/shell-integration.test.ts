@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,8 +13,10 @@ import { DELEGATION_CUSTOM_TYPE } from '../src/core/prompt.ts';
 import { DEVICE_WARNING_TTL_MS, type VoiceStripView } from '../src/core/view-model.ts';
 import {
   createFakeAudioHost,
+  maxHeldPlaybackBytes,
   resolveHostBinaryPath,
   startAudioHost,
+  type AudioHostProcessLike,
   type DeviceWarning,
 } from '../src/shell/audio-client.ts';
 import { VoiceRuntime } from '../src/shell/runtime.ts';
@@ -880,4 +883,127 @@ test('muted Live 1 drops zero-PCM upstream while Duplex 1 keeps steady clock, an
   assert.equal(duplexWs.sent.length - beforeDuplex, 10);
 
   await duplexRuntime.stop();
+});
+
+test('audio-client bounds heldPlayback under stdin backpressure, drops oldest chunks, drains cleanly, and clears on flushPlayback', async () => {
+  const stdinEmitter = new EventEmitter();
+  const stdoutEmitter = new EventEmitter();
+  const stderrEmitter = new EventEmitter();
+  const controlEmitter = new EventEmitter();
+  const procEmitter = new EventEmitter();
+
+  const written: Buffer[] = [];
+  const controls: string[] = [];
+  let blockWrites = true;
+
+  const fakeChild: AudioHostProcessLike = {
+    stdin: {
+      writable: true,
+      write(chunk: Uint8Array | string) {
+        written.push(Buffer.isBuffer(chunk) ? Buffer.from(chunk) : Buffer.from(chunk));
+
+        return !blockWrites;
+      },
+      end() {},
+      on(event, listener) {
+        stdinEmitter.on(event, listener);
+      },
+    },
+    stdout: {
+      on(event, listener) {
+        stdoutEmitter.on(event, listener);
+      },
+    },
+    stderr: {
+      on(event, listener) {
+        stderrEmitter.on(event, listener);
+      },
+    },
+    stdio: [
+      null,
+      null,
+      null,
+      {
+        writable: true,
+        write(chunk: string) {
+          controls.push(chunk);
+        },
+        destroy() {},
+        on(event, listener) {
+          controlEmitter.on(event, listener);
+        },
+      },
+    ],
+    kill() { return true; },
+    once(event, listener) {
+      procEmitter.once(event, listener);
+    },
+  };
+
+  // maxPlayoutMs = 100 ms -> 100 * 48 = 4,800 bytes = exactly 5 x 960-byte (20 ms) frames.
+  const maxPlayoutMs = 100;
+  assert.equal(maxHeldPlaybackBytes(maxPlayoutMs), 4_800);
+  assert.equal(maxHeldPlaybackBytes(1), 960);
+
+  const hostPromise = startAudioHost({
+    maxPlayoutMs,
+    readyTimeoutMs: 1_000,
+    spawnHost: () => fakeChild,
+  });
+
+  stderrEmitter.emit('data', Buffer.from(`${JSON.stringify({ event: 'ready', inputRate: 48_000, outputRate: 48_000 })}\n`));
+  const host = await hostPromise;
+
+  // Chunk 0 writes to stdin and returns false -> triggers backpressure (stdinBlocked = true).
+  const frameSize = 960;
+  const makeChunk = (tag: number, size = frameSize) => Buffer.alloc(size, tag);
+
+  host.writePlayback(makeChunk(0));
+  assert.equal(written.length, 1);
+  assert.equal(written[0]?.[0], 0);
+
+  // Push 20 more chunks (19,200 bytes >> 4,800 byte cap) while stdin is blocked.
+  for (let tag = 1; tag <= 20; tag += 1) {
+    host.writePlayback(makeChunk(tag));
+  }
+
+  // Nothing additional was written while blocked.
+  assert.equal(written.length, 1);
+
+  // Release backpressure and emit drain: ONLY the newest 5 chunks (16..20, 4,800 bytes) are drained in order!
+  blockWrites = false;
+  stdinEmitter.emit('drain');
+
+  const drained = written.slice(1);
+  assert.equal(drained.length, 5);
+  assert.deepEqual(drained.map(buf => buf[0]), [16, 17, 18, 19, 20]);
+  assert.equal(drained.reduce((sum, buf) => sum + buf.byteLength, 0), 4_800);
+
+  // Single oversized chunk (> 4,800 bytes) while blocked is trimmed to newest 4,800 bytes on even sample boundary.
+  written.length = 0;
+  blockWrites = true;
+  host.writePlayback(makeChunk(99));
+  const oversized = Buffer.concat([makeChunk(1, 3_000), makeChunk(2, 4_800)]);
+  host.writePlayback(oversized);
+  blockWrites = false;
+  stdinEmitter.emit('drain');
+
+  assert.equal(written.length, 2);
+  assert.equal(written[1]?.byteLength, 4_800);
+  assert.equal(written[1]?.[0], 2);
+
+  // flushPlayback() clears heldPlayback and sends 'F' so drain writes nothing stale.
+  written.length = 0;
+  blockWrites = true;
+  host.writePlayback(makeChunk(50));
+  host.writePlayback(makeChunk(51));
+  host.writePlayback(makeChunk(52));
+  host.flushPlayback();
+  blockWrites = false;
+  stdinEmitter.emit('drain');
+
+  assert.equal(written.length, 1);
+  assert.deepEqual(controls, ['F']);
+
+  await host.close();
 });

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
@@ -68,6 +69,12 @@ struct Feeder {
     discontinuity_next: bool,
     /// Progress of the 5 ms wire-side linear fade-in after start, flush, or resampler reset.
     fade_in_pos: usize,
+    /// Monotonic generation bumped under the mutex on write/end/flush/wake.
+    signal_gen: u64,
+    /// Last `signal_gen` observed by `feed()` (when idle) or `wait_for_work()`.
+    seen_gen: u64,
+    /// Sticky wake flag set by `wake()` so shutdown wakeups survive an intervening `feed()`.
+    woken: bool,
     samples: Vec<f32>,
     resampled: Vec<f32>,
 }
@@ -103,6 +110,9 @@ impl Playout {
                 catchup_active: false,
                 discontinuity_next: false,
                 fade_in_pos: 0,
+                signal_gen: 0,
+                seen_gen: 0,
+                woken: false,
                 samples: Vec::with_capacity(FEED_BYTES / 2),
                 resampled: Vec::with_capacity(4_096),
             }),
@@ -227,34 +237,88 @@ impl Playout {
         if let Some(cap_ms) = self.max_playout_ms {
             self.trim_excess(&mut feeder, cap_ms);
         }
+        feeder.signal_gen = feeder.signal_gen.wrapping_add(1);
         drop(feeder);
         self.wake.notify_one();
     }
 
     pub fn end(&self) {
-        self.lock().eof = true;
+        let mut feeder = self.lock();
+        feeder.eof = true;
+        feeder.signal_gen = feeder.signal_gen.wrapping_add(1);
+        drop(feeder);
         self.wake.notify_one();
     }
 
     /// Wakes the feeder thread immediately (used on shutdown).
     pub fn wake(&self) {
+        let mut feeder = self.lock();
+        feeder.woken = true;
+        feeder.signal_gen = feeder.signal_gen.wrapping_add(1);
+        drop(feeder);
         self.wake.notify_all();
     }
 
-    /// Sleeps until new stdin audio arrives, flush/EOF happens, or `timeout` elapses.
-    pub fn wait_for_work(&self, timeout: Duration) {
+    fn has_work_locked(&self, feeder: &Feeder) -> bool {
+        if feeder.pending.is_empty()
+            && self.buffers.queued.load(Ordering::Acquire) == 0
+            && !feeder.eof
+        {
+            return false;
+        }
+        if !feeder.primed {
+            let preroll_ms = match self.max_playout_ms {
+                Some(cap_ms) => PREROLL_MS.min(cap_ms),
+                None => PREROLL_MS,
+            };
+            if !feeder.eof && feeder.pending.len() < ms_to_wire_bytes(preroll_ms) {
+                return false;
+            }
+        }
+        if let Some(cap_ms) = self.max_playout_ms {
+            let device_target_ms = DEVICE_QUEUE_TARGET_MS.min(cap_ms);
+            if !feeder.eof && self.queued_wire_bytes() >= ms_to_wire_bytes(device_target_ms) {
+                return false;
+            }
+        }
+        let queue = &self.buffers.playback;
+        let step_blocks = (self.rate as usize / 50).div_ceil(BLOCK) + 2;
+        if queue.len() + step_blocks > queue.capacity() {
+            return false;
+        }
+        feeder.pending.len() >= 2 || (feeder.eof && !feeder.drained)
+    }
+
+    /// Sleeps until new stdin audio arrives, flush/EOF/wake happens, `stop` is set,
+    /// or `timeout` elapses. Checks the predicate under the mutex so wakeups arriving
+    /// between `feed()` and `wait_for_work()` are never lost.
+    pub fn wait_for_work(&self, timeout: Duration, stop: &AtomicBool) {
         let guard = self.lock();
-        let _ = self
+        let (mut guard, _) = self
             .wake
-            .wait_timeout(guard, timeout)
+            .wait_timeout_while(guard, timeout, |feeder| {
+                !stop.load(Ordering::Acquire)
+                    && !feeder.woken
+                    && feeder.signal_gen == feeder.seen_gen
+                    && !self.has_work_locked(feeder)
+            })
             .unwrap_or_else(PoisonError::into_inner);
+        guard.seen_gen = guard.signal_gen;
+        guard.woken = false;
     }
 
     /// Moves at most one feed step into the playback queue.
     /// Returns Ok(true) when it did work.
     pub fn feed(&self) -> Result<bool, String> {
         let mut guard = self.lock();
-        let feeder = &mut *guard;
+        let did_work = self.feed_locked(&mut guard)?;
+        if !did_work {
+            guard.seen_gen = guard.signal_gen;
+        }
+        Ok(did_work)
+    }
+
+    fn feed_locked(&self, feeder: &mut Feeder) -> Result<bool, String> {
 
         // Detect underrun while live so the next burst re-builds the 60 ms jitter pre-roll.
         if feeder.pending.is_empty()
@@ -387,6 +451,7 @@ impl Playout {
         while let Some(frame) = self.buffers.playback.pop() {
             self.buffers.release(frame.len);
         }
+        feeder.signal_gen = feeder.signal_gen.wrapping_add(1);
         drop(feeder);
         self.wake.notify_one();
     }
@@ -414,7 +479,6 @@ impl Playout {
 mod tests {
     use super::*;
     use crate::buffers::Playback;
-    use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
     const RATE: u32 = 48_000;
@@ -878,5 +942,96 @@ mod tests {
         }
         assert!(prev.abs() < 1e-6);
         assert!(max_step < 0.015, "fill_mono step discontinuity: {max_step}");
+    }
+
+    #[test]
+    fn wait_for_work_never_loses_wakeup_from_write_flush_end_wake_or_stop() {
+        let stop = AtomicBool::new(false);
+        let long_timeout = Duration::from_secs(2);
+        let max_immediate = Duration::from_millis(100);
+
+        // 1. write() right after feed() returns Ok(false) must return immediately (even sub-preroll).
+        let (_buffers, playout) = setup();
+        assert!(!playout.feed().unwrap());
+        playout.write(&constant_pcm(8_000, 20));
+        let start = Instant::now();
+        playout.wait_for_work(long_timeout, &stop);
+        assert!(
+            start.elapsed() < max_immediate,
+            "write() wakeup lost: waited {:?}",
+            start.elapsed()
+        );
+
+        // 2. write() with enough audio for preroll returns immediately too.
+        assert!(!playout.feed().unwrap());
+        playout.write(&constant_pcm(8_000, 60));
+        let start = Instant::now();
+        playout.wait_for_work(long_timeout, &stop);
+        assert!(
+            start.elapsed() < max_immediate,
+            "primed write() wakeup lost: waited {:?}",
+            start.elapsed()
+        );
+        while playout.feed().unwrap() {}
+
+        // 3. flush() right after feed() returns Ok(false) must return immediately.
+        let (_buffers, playout) = setup();
+        assert!(!playout.feed().unwrap());
+        playout.flush();
+        let start = Instant::now();
+        playout.wait_for_work(long_timeout, &stop);
+        assert!(
+            start.elapsed() < max_immediate,
+            "flush() wakeup lost: waited {:?}",
+            start.elapsed()
+        );
+
+        // 4. end() right after feed() returns Ok(false) must return immediately.
+        let (_buffers, playout) = setup();
+        assert!(!playout.feed().unwrap());
+        playout.end();
+        let start = Instant::now();
+        playout.wait_for_work(long_timeout, &stop);
+        assert!(
+            start.elapsed() < max_immediate,
+            "end() wakeup lost: waited {:?}",
+            start.elapsed()
+        );
+
+        // 5. wake() called even before an intervening feed() must not be swallowed.
+        let (_buffers, playout) = setup();
+        playout.wake();
+        assert!(!playout.feed().unwrap());
+        let start = Instant::now();
+        playout.wait_for_work(long_timeout, &stop);
+        assert!(
+            start.elapsed() < max_immediate,
+            "wake() wakeup lost across feed(): waited {:?}",
+            start.elapsed()
+        );
+
+        // 6. stop flag set right before wait_for_work returns immediately.
+        let (_buffers, playout) = setup();
+        assert!(!playout.feed().unwrap());
+        stop.store(true, Ordering::Release);
+        let start = Instant::now();
+        playout.wait_for_work(long_timeout, &stop);
+        assert!(
+            start.elapsed() < max_immediate,
+            "stop flag wakeup lost: waited {:?}",
+            start.elapsed()
+        );
+
+        // 7. When truly idle with no new events, wait_for_work sleeps the timeout instead of spinning.
+        stop.store(false, Ordering::Release);
+        let (_buffers, playout) = setup();
+        assert!(!playout.feed().unwrap());
+        let start = Instant::now();
+        playout.wait_for_work(Duration::from_millis(25), &stop);
+        assert!(
+            start.elapsed() >= Duration::from_millis(15),
+            "wait_for_work busy-spun when idle: {:?}",
+            start.elapsed()
+        );
     }
 }

@@ -234,3 +234,115 @@ test('createVoiceSessionLogger redacts secrets/audio blobs, bounds giant payload
   await broken.flush();
   assert.equal(warnings.length, 1);
 });
+
+test('createVoiceSessionLogger guards log() during and after close() so no FileHandle is reopened or leaked', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-log-close-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const logger = createVoiceSessionLogger({ piSessionId: 'close-guard', logDir: root });
+  logger.log({ event: 'context_text', text: 'before-close' });
+
+  // Start close(), then synchronously enqueue late logs while close() is in flight.
+  const closing = logger.close();
+  const closingAgain = logger.close();
+  assert.equal(closingAgain, closing);
+
+  logger.log({ event: 'context_text', text: 'during-close' });
+  logger.recordTranscriptStart('late-tr', 'user');
+  logger.recordTranscriptDelta('late-tr', 'should never flush', false);
+  logger.recordTranscriptStop('late-tr');
+
+  await closing;
+
+  const afterFirstClose = fs.readFileSync(logger.logPath, 'utf8')
+    .trim()
+    .split('\n')
+    .map(line => JSON.parse(line) as Record<string, unknown>);
+
+  assert.equal(afterFirstClose.length, 1);
+  assert.equal(afterFirstClose[0]?.text, 'before-close');
+
+  // Remove the log file; late logs, flush(), flushSync(), and timer ticks after close() must never reopen or recreate it.
+  fs.rmSync(logger.logPath);
+  logger.log({ event: 'context_text', text: 'after-close' });
+  logger.log({
+    event: 'session_end',
+    reason: 'user',
+    durationSeconds: 1,
+    usage: { audioSeconds: 1, videoSeconds: 0, thinkingInputTokens: 0, thinkingOutputTokens: 0, estimatedUsd: 0 },
+    estimatedUsd: 0,
+  });
+  logger.flushSync();
+  await logger.flush();
+  await new Promise(resolve => setTimeout(resolve, 45));
+  await logger.close();
+
+  assert.equal(fs.existsSync(logger.logPath), false);
+});
+
+test('createVoiceSessionLogger flushSync() preserves every queued line with zero loss and zero duplication while async flush is in flight', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-log-flush-sync-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  // Case 1: Async flush is in flight during initial mkdir/open when session_end triggers flushSync().
+  const fresh = createVoiceSessionLogger({ piSessionId: 'inflight-fresh', logDir: path.join(root, 'nested') });
+  fresh.log({ event: 'context_text', text: 'line-1' });
+  const freshInflight = fresh.flush();
+  fresh.log({ event: 'context_text', text: 'line-2' });
+  fresh.log({
+    event: 'session_end',
+    reason: 'user',
+    durationSeconds: 2,
+    usage: { audioSeconds: 2, videoSeconds: 0, thinkingInputTokens: 0, thinkingOutputTokens: 0, estimatedUsd: 0 },
+    estimatedUsd: 0,
+  });
+
+  // Synchronously persisted immediately, even before awaiting freshInflight.
+  const immediateFresh = fs.readFileSync(fresh.logPath, 'utf8')
+    .trim()
+    .split('\n')
+    .map(line => JSON.parse(line) as Record<string, unknown>);
+
+  assert.deepEqual(immediateFresh.map(r => r.text ?? r.event), ['line-1', 'line-2', 'session_end']);
+
+  await freshInflight;
+  await fresh.close();
+
+  const finalFresh = fs.readFileSync(fresh.logPath, 'utf8')
+    .trim()
+    .split('\n')
+    .map(line => JSON.parse(line) as Record<string, unknown>);
+
+  assert.deepEqual(finalFresh.map(r => r.text ?? r.event), ['line-1', 'line-2', 'session_end']);
+
+  // Case 2: Handle is already open and handle.write() is in flight when more lines + flushSync() run.
+  const openLogger = createVoiceSessionLogger({ piSessionId: 'inflight-open', logDir: root });
+  openLogger.log({ event: 'context_text', text: 'seed' });
+  await openLogger.flush();
+
+  openLogger.log({ event: 'context_text', text: 'async-inflight' });
+  const writeInflight = openLogger.flush();
+  openLogger.log({ event: 'context_text', text: 'sync-queued-1' });
+  openLogger.log({ event: 'context_text', text: 'sync-queued-2' });
+  openLogger.flushSync();
+
+  // Sync-queued lines are already on disk before the in-flight async write finishes.
+  const beforeAwait = fs.readFileSync(openLogger.logPath, 'utf8')
+    .trim()
+    .split('\n')
+    .map(line => (JSON.parse(line) as Record<string, unknown>).text);
+
+  assert.equal(beforeAwait.includes('sync-queued-1'), true);
+  assert.equal(beforeAwait.includes('sync-queued-2'), true);
+
+  await writeInflight;
+  await openLogger.close();
+
+  const allTexts = fs.readFileSync(openLogger.logPath, 'utf8')
+    .trim()
+    .split('\n')
+    .map(line => String((JSON.parse(line) as Record<string, unknown>).text))
+    .sort();
+
+  assert.deepEqual(allTexts, ['async-inflight', 'seed', 'sync-queued-1', 'sync-queued-2']);
+});

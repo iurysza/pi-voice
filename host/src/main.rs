@@ -278,7 +278,7 @@ fn run(config: RunConfig) -> ExitCode {
             while !shared.stopped() {
                 match playout.feed() {
                     Ok(true) => {}
-                    Ok(false) => playout.wait_for_work(Duration::from_millis(5)),
+                    Ok(false) => playout.wait_for_work(Duration::from_millis(5), &shared.stop),
                     Err(message) => {
                         shared.fail(message);
                         break;

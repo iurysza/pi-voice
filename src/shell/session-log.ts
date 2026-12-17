@@ -383,9 +383,11 @@ export function createVoiceSessionLogger(options: CreateSessionLoggerOptions = {
   let dirReady = false;
   let warned = false;
   let disabled = false;
+  let closed = false;
   let flushTimer: ReturnType<typeof setTimeout> | undefined;
   let handle: FileHandle | undefined;
   let flushPromise: Promise<void> | undefined;
+  let closePromise: Promise<void> | undefined;
 
   const FLUSH_INTERVAL_MS = 25;
   const FLUSH_BATCH_LINES = 32;
@@ -402,6 +404,13 @@ export function createVoiceSessionLogger(options: CreateSessionLoggerOptions = {
     clearFlushTimer();
     pendingLines.length = 0;
 
+    const current = handle;
+    handle = undefined;
+
+    if (current) {
+      void current.close().catch(() => undefined);
+    }
+
     if (!warned) {
       warned = true;
       const detail = error instanceof Error ? error.message : 'write failed';
@@ -411,18 +420,22 @@ export function createVoiceSessionLogger(options: CreateSessionLoggerOptions = {
 
   async function drainAsync(): Promise<void> {
     while (pendingLines.length > 0 && !disabled) {
-      const batch = pendingLines.join('');
-      pendingLines.length = 0;
-
       try {
         if (!dirReady) {
           await mkdir(dirname(resolved.logPath), { recursive: true, mode: 0o700 });
           dirReady = true;
         }
 
+        if (disabled || pendingLines.length === 0) return;
+
         if (!handle) {
           handle = await open(resolved.logPath, 'a', 0o600);
         }
+
+        if (disabled || pendingLines.length === 0) return;
+
+        const batch = pendingLines.join('');
+        pendingLines.length = 0;
 
         await handle.write(batch, null, 'utf8');
       } catch (error) {
@@ -440,7 +453,7 @@ export function createVoiceSessionLogger(options: CreateSessionLoggerOptions = {
       flushPromise = drainAsync().finally(() => {
         flushPromise = undefined;
 
-        if (pendingLines.length > 0 && !disabled) {
+        if (pendingLines.length > 0 && !disabled && !closed) {
           scheduleFlush();
         }
       });
@@ -450,7 +463,7 @@ export function createVoiceSessionLogger(options: CreateSessionLoggerOptions = {
   }
 
   function scheduleFlush(): void {
-    if (disabled || flushPromise) return;
+    if (disabled || closed || flushPromise) return;
 
     if (pendingLines.length >= FLUSH_BATCH_LINES) {
       void startFlush();
@@ -462,7 +475,7 @@ export function createVoiceSessionLogger(options: CreateSessionLoggerOptions = {
     flushTimer = setTimeout(() => {
       flushTimer = undefined;
 
-      if (pendingLines.length > 0 && !disabled) {
+      if (pendingLines.length > 0 && !disabled && !closed) {
         void startFlush();
       }
     }, FLUSH_INTERVAL_MS);
@@ -472,7 +485,7 @@ export function createVoiceSessionLogger(options: CreateSessionLoggerOptions = {
   function flushSync(): void {
     clearFlushTimer();
 
-    if (disabled || pendingLines.length === 0 || flushPromise) return;
+    if (disabled || pendingLines.length === 0) return;
     const batch = pendingLines.join('');
     pendingLines.length = 0;
 
@@ -491,36 +504,60 @@ export function createVoiceSessionLogger(options: CreateSessionLoggerOptions = {
   async function flush(): Promise<void> {
     clearFlushTimer();
 
-    if (disabled) return;
+    if (closePromise) {
+      await closePromise;
+
+      return;
+    }
+
+    if (disabled || closed) return;
 
     if (flushPromise) {
       await flushPromise;
     }
 
-    if (pendingLines.length > 0 && !disabled) {
+    if (pendingLines.length > 0 && !disabled && !closed) {
       await startFlush();
     }
   }
 
-  async function close(): Promise<void> {
-    await flush();
-    const current = handle;
-    handle = undefined;
+  function close(): Promise<void> {
+    if (closePromise) return closePromise;
+    closed = true;
+    clearFlushTimer();
+    openTranscripts.clear();
 
-    if (current) {
-      try {
-        await current.close();
-      } catch {
-        // Ignore close errors during teardown.
+    closePromise = (async () => {
+      if (!disabled) {
+        if (flushPromise) {
+          await flushPromise;
+        }
+
+        if (pendingLines.length > 0 && !disabled) {
+          await startFlush();
+        }
       }
-    }
+
+      const current = handle;
+      handle = undefined;
+
+      if (current) {
+        try {
+          await current.close();
+        } catch {
+          // Ignore close errors during teardown.
+        }
+      }
+    })();
+
+    return closePromise;
   }
 
   function enqueueLine(record: Record<string, Json>, syncFlush: boolean): void {
-    if (disabled) return;
+    if (disabled || closed) return;
     pendingLines.push(`${JSON.stringify(record)}\n`);
 
-    if (syncFlush && !flushPromise) {
+    if (syncFlush) {
       flushSync();
 
       return;
@@ -530,7 +567,7 @@ export function createVoiceSessionLogger(options: CreateSessionLoggerOptions = {
   }
 
   function log(payload: VoiceLogPayload, nowMs = now()): void {
-    if (disabled) return;
+    if (disabled || closed) return;
 
     const record: Record<string, Json> = {
       ts: new Date(nowMs).toISOString(),
@@ -587,6 +624,7 @@ export function createVoiceSessionLogger(options: CreateSessionLoggerOptions = {
     },
     log,
     recordTranscriptStart(transcriptId, source, nowMs = now()) {
+      if (disabled || closed) return;
       const existing = openTranscripts.get(transcriptId);
 
       if (existing) {

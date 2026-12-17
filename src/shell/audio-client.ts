@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Option, Schema } from 'effect';
-import { CAPTURE_FRAME_BYTES, CAPTURE_FRAME_MS, GEMINI_INPUT_RATE } from '../core/live-interactions.ts';
+import { CAPTURE_FRAME_BYTES, CAPTURE_FRAME_MS, GEMINI_INPUT_RATE, GEMINI_OUTPUT_RATE } from '../core/live-interactions.ts';
 import { VoiceError } from '../core/session.ts';
 
 export const HELPER_READY_TIMEOUT_MS = 5_000;
@@ -78,6 +78,16 @@ const decodeDeviceList = Schema.decodeUnknownOption(Schema.fromJsonString(Device
 const MAX_HOST_SEARCH_DEPTH = 6;
 
 const EMPTY_BUFFER = Buffer.alloc(0);
+
+const PLAYBACK_BYTES_PER_MS = (GEMINI_OUTPUT_RATE / 1000) * 2;
+
+const MIN_HELD_PLAYBACK_BYTES = PLAYBACK_BYTES_PER_MS * 20;
+
+export function maxHeldPlaybackBytes(maxPlayoutMs: number): number {
+  const safeMs = Number.isFinite(maxPlayoutMs) && maxPlayoutMs > 0 ? maxPlayoutMs : 0;
+
+  return Math.max(Math.floor(safeMs * PLAYBACK_BYTES_PER_MS), MIN_HELD_PLAYBACK_BYTES);
+}
 
 let cachedDefaultHostBinary: string | undefined;
 
@@ -156,16 +166,51 @@ export function listAudioDevicesAsync(binaryPath = resolveHostBinaryPath()): Pro
   });
 }
 
+export interface AudioHostProcessLike {
+  readonly stdin: {
+    readonly writable: boolean;
+    write(chunk: Uint8Array | string): boolean;
+    end(): unknown;
+    on(event: 'drain', listener: () => void): unknown;
+    on(event: 'error', listener: (error: Error) => void): unknown;
+  } | null;
+  readonly stdout: {
+    on(event: 'data', listener: (chunk: Buffer) => void): unknown;
+    on(event: 'error', listener: (error: Error) => void): unknown;
+  } | null;
+  readonly stderr: {
+    on(event: 'data', listener: (chunk: Buffer) => void): unknown;
+  } | null;
+  readonly stdio: readonly [
+    unknown,
+    unknown,
+    unknown,
+    ({
+      readonly writable?: boolean;
+      write?(chunk: string): unknown;
+      destroy(): unknown;
+      on(event: 'error', listener: (error: Error) => void): unknown;
+    } | null | undefined)?,
+    ...unknown[],
+  ];
+  kill(signal?: NodeJS.Signals): boolean;
+  once(event: 'error', listener: (error: Error) => void): unknown;
+  once(event: 'exit', listener: (code: number | null) => void): unknown;
+}
+
+export type SpawnAudioHost = (binaryPath: string, args: readonly string[]) => AudioHostProcessLike;
+
 export interface StartAudioHostOptions {
   readonly binaryPath?: string;
   readonly maxPlayoutMs: number;
   readonly readyTimeoutMs?: number;
+  readonly spawnHost?: SpawnAudioHost;
 }
 
 export function startAudioHost(options: StartAudioHostOptions): Promise<AudioHostPort> {
   const binaryPath = options.binaryPath ?? resolveHostBinaryPath();
 
-  if (!existsSync(binaryPath)) {
+  if (!options.spawnHost && !existsSync(binaryPath)) {
     return Promise.reject(new VoiceError({
       code: 'host-missing',
       message: `Rust audio host missing at ${binaryPath}. Run \`npm run build:host\` to compile pi-voice-host.`,
@@ -173,6 +218,7 @@ export function startAudioHost(options: StartAudioHostOptions): Promise<AudioHos
   }
 
   const readyTimeoutMs = options.readyTimeoutMs ?? HELPER_READY_TIMEOUT_MS;
+  const maxHeldBytes = maxHeldPlaybackBytes(options.maxPlayoutMs);
 
   const args = [
     '--control-fd', '3',
@@ -183,7 +229,11 @@ export function startAudioHost(options: StartAudioHostOptions): Promise<AudioHos
 
   return new Promise((resolve, reject) => {
     const events = new EventEmitter();
-    const child = spawn(binaryPath, args, { stdio: ['pipe', 'pipe', 'pipe', 'pipe'] });
+
+    const child: AudioHostProcessLike = options.spawnHost
+      ? options.spawnHost(binaryPath, args)
+      : spawn(binaryPath, args, { stdio: ['pipe', 'pipe', 'pipe', 'pipe'] });
+
     const control = child.stdio[3];
 
     let ready = false;
@@ -192,8 +242,33 @@ export function startAudioHost(options: StartAudioHostOptions): Promise<AudioHos
     let stderrBuffer = '';
     let remainder: Buffer = EMPTY_BUFFER;
     let heldPlayback: Buffer[] = [];
+    let heldPlaybackBytes = 0;
     const startupWarnings: DeviceWarning[] = [];
     let stdinBlocked = false;
+
+    const enqueueHeldPlayback = (chunk: Buffer) => {
+      if (chunk.byteLength >= maxHeldBytes) {
+        const keepBytes = maxHeldBytes & ~1;
+
+        const tail = keepBytes > 0 && chunk.byteLength > keepBytes
+          ? chunk.subarray(chunk.byteLength - keepBytes)
+          : chunk;
+
+        heldPlayback = [tail];
+        heldPlaybackBytes = tail.byteLength;
+
+        return;
+      }
+
+      heldPlayback.push(chunk);
+      heldPlaybackBytes += chunk.byteLength;
+
+      while (heldPlaybackBytes > maxHeldBytes && heldPlayback.length > 1) {
+        const dropped = heldPlayback.shift();
+
+        if (dropped) heldPlaybackBytes -= dropped.byteLength;
+      }
+    };
 
     const flushHeldPlayback = () => {
       stdinBlocked = false;
@@ -201,7 +276,10 @@ export function startAudioHost(options: StartAudioHostOptions): Promise<AudioHos
       while (heldPlayback.length > 0 && child.stdin?.writable) {
         const next = heldPlayback.shift();
 
-        if (next && child.stdin.write(next) === false) {
+        if (!next) continue;
+        heldPlaybackBytes = Math.max(0, heldPlaybackBytes - next.byteLength);
+
+        if (child.stdin.write(next) === false) {
           stdinBlocked = true;
 
           return;
@@ -212,7 +290,9 @@ export function startAudioHost(options: StartAudioHostOptions): Promise<AudioHos
     const writeControl = (command: 'F' | 'M' | 'U') => {
       if (closed) return;
 
-      if (control && 'writable' in control && control.writable) control.write(command);
+      if (control && 'writable' in control && control.writable && typeof control.write === 'function') {
+        control.write(command);
+      }
     };
 
     const settle = (error?: VoiceError, host?: AudioHostPort) => {
@@ -262,7 +342,7 @@ export function startAudioHost(options: StartAudioHostOptions): Promise<AudioHos
           : Buffer.from(pcm24k.buffer, pcm24k.byteOffset, pcm24k.byteLength);
 
         if (stdinBlocked) {
-          heldPlayback.push(chunk);
+          enqueueHeldPlayback(chunk);
 
           return;
         }
@@ -272,6 +352,7 @@ export function startAudioHost(options: StartAudioHostOptions): Promise<AudioHos
       flushPlayback() {
         if (closed) return;
         heldPlayback = [];
+        heldPlaybackBytes = 0;
         writeControl('F');
       },
       setMuted(muted) {
@@ -281,6 +362,7 @@ export function startAudioHost(options: StartAudioHostOptions): Promise<AudioHos
         if (closed) return;
         closed = true;
         heldPlayback = [];
+        heldPlaybackBytes = 0;
         remainder = EMPTY_BUFFER;
         events.removeAllListeners();
 

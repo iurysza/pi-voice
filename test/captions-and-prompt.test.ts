@@ -9,6 +9,8 @@ import {
   PEER_SYSTEM_PROMPT,
   buildCarryoverFromBranch,
   buildSystemInstruction,
+  extractCarryoverTurns,
+  extractRecentCarryoverTurns,
 } from '../src/core/prompt.ts';
 
 test('rolling captions tracks concurrent user and model streams, merges within 900ms, and caps at 3 rows', () => {
@@ -78,4 +80,21 @@ test('buildCarryoverFromBranch extracts last 3 turns cleanly without XML tags or
   assert.ok(text.includes('User: Turn 2'));
   assert.ok(text.includes('User: Turn 4'));
   assert.ok(text.includes('Assistant: Answer 4'));
+
+  // O(tail) reverse scan matches forward extractCarryoverTurns().slice(-k) exactly across edge cases.
+  const tricky = [
+    { type: 'message', message: { role: 'assistant', content: 'Orphan assistant before any user' } },
+    { type: 'message', message: { role: 'user', content: 'U1' } },
+    { type: 'message', message: { role: 'assistant', content: 'A1 early' } },
+    { type: 'message', message: { role: 'assistant', content: 'A1 final' } },
+    { type: 'message', message: { role: 'user', content: 'U2' } },
+    { type: 'message', message: { role: 'assistant', content: 'A2 clean' } },
+    { type: 'message', message: { role: 'assistant', content: 'A2 failed', stopReason: 'error' } },
+    { type: 'custom_message', customType: 'pi-voice.delegation', content: 'U3 delegated' },
+    { type: 'message', message: { role: 'user', content: 'U4 no reply yet' } },
+  ];
+
+  assert.deepEqual(extractRecentCarryoverTurns(tricky, 3), extractCarryoverTurns(tricky).slice(-3));
+  assert.deepEqual(extractRecentCarryoverTurns(tricky, 10), extractCarryoverTurns(tricky));
+  assert.deepEqual(extractRecentCarryoverTurns([{ type: 'message', message: { role: 'assistant', content: 'Only assistant' } }], 3), []);
 });

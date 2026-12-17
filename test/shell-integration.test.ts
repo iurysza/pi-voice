@@ -807,3 +807,77 @@ test('voiceExtension writes session-correlated JSONL debug logs, links bidirecti
   assert.equal(secondEnd.reason, 'error');
   assert.match(String(secondEnd.error), /\[redacted-api-key\]/);
 });
+
+test('muted Live 1 drops zero-PCM upstream while Duplex 1 keeps steady clock, and idle ticks skip unchanged UI renders', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-opt-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const noopBridge = { startTurn() {}, steerTurn() {}, abortTurn() {}, resetTracking() {}, dispose() {} };
+  const ctx = { sessionManager: { getBranch: () => [], getSessionId: () => 'opt-sess' } } as unknown as Parameters<VoiceRuntime['start']>[0]['ctx'];
+  const frame = new Uint8Array(CAPTURE_FRAME_BYTES);
+
+  // 1. Live mode muted -> 0 audio frames sent upstream.
+  const liveHost = createFakeAudioHost();
+  const liveWs = createFakeLiveSessionPort();
+  let uiUpdates = 0;
+  let fakeNow = 10_000;
+
+  const liveRuntime = new VoiceRuntime({
+    piBridge: noopBridge,
+    ui: { onUpdate: () => { uiUpdates += 1; }, onNotify() {} },
+    startAudioHost: async () => liveHost,
+    createWsClient: () => liveWs,
+    now: () => fakeNow,
+    logDir: dir,
+  });
+
+  await liveRuntime.start({ ctx, settings: DEFAULT_SETTINGS, apiKey: Redacted.make('test-key'), modeOverride: 'live' });
+  await new Promise(resolve => setImmediate(resolve));
+  liveWs.emitEvent({ tag: 'created', interactionId: 'ix_live_opt' });
+  liveRuntime.toggleMute();
+
+  const beforeLive = liveWs.sent.length;
+
+  for (let i = 0; i < 10; i += 1) liveHost.emitFrame(frame);
+  assert.equal(liveWs.sent.length, beforeLive);
+
+  // 9 idle ticks within the same second (100ms..900ms) emit 0 redundant UI updates; crossing to +1000ms emits 1.
+  uiUpdates = 0;
+
+  for (let i = 1; i <= 9; i += 1) {
+    fakeNow = 10_000 + i * 100;
+    liveRuntime.tickNow();
+  }
+
+  assert.equal(uiUpdates, 0);
+  fakeNow = 11_000;
+  liveRuntime.tickNow();
+  assert.equal(uiUpdates, 1);
+
+  await liveRuntime.stop();
+
+  // 2. Duplex mode muted -> keeps sending steady clock frames upstream.
+  const duplexHost = createFakeAudioHost();
+  const duplexWs = createFakeLiveSessionPort();
+
+  const duplexRuntime = new VoiceRuntime({
+    piBridge: noopBridge,
+    ui: { onUpdate() {}, onNotify() {} },
+    startAudioHost: async () => duplexHost,
+    createWsClient: () => duplexWs,
+    now: () => fakeNow,
+    logDir: dir,
+  });
+
+  await duplexRuntime.start({ ctx, settings: DEFAULT_SETTINGS, apiKey: Redacted.make('test-key'), modeOverride: 'duplex' });
+  await new Promise(resolve => setImmediate(resolve));
+  duplexWs.emitEvent({ tag: 'created', interactionId: 'ix_duplex_opt' });
+  duplexRuntime.toggleMute();
+
+  const beforeDuplex = duplexWs.sent.length;
+
+  for (let i = 0; i < 10; i += 1) duplexHost.emitFrame(frame);
+  assert.equal(duplexWs.sent.length - beforeDuplex, 10);
+
+  await duplexRuntime.stop();
+});

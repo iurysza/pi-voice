@@ -1,4 +1,4 @@
-import { spawn, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { dirname, join } from 'node:path';
@@ -73,12 +73,22 @@ const DeviceListSchema = Schema.Struct({
   output: Schema.optionalKey(Schema.Struct({ name: Schema.NullOr(Schema.String) })),
 });
 
+const decodeDeviceList = Schema.decodeUnknownOption(Schema.fromJsonString(DeviceListSchema));
+
 const MAX_HOST_SEARCH_DEPTH = 6;
+
+const EMPTY_BUFFER = Buffer.alloc(0);
+
+let cachedDefaultHostBinary: string | undefined;
 
 export function resolveHostBinaryPath(fromUrl: string | URL = import.meta.url): string {
   const envOverride = process.env.PI_VOICE_HOST?.trim();
 
   if (envOverride) return envOverride;
+
+  if (fromUrl === import.meta.url && cachedDefaultHostBinary && existsSync(cachedDefaultHostBinary)) {
+    return cachedDefaultHostBinary;
+  }
 
   const binaryName = process.platform === 'win32' ? 'pi-voice-host.exe' : 'pi-voice-host';
   const startDir = dirname(fileURLToPath(fromUrl));
@@ -87,7 +97,11 @@ export function resolveHostBinaryPath(fromUrl: string | URL = import.meta.url): 
   for (let depth = 0; depth <= MAX_HOST_SEARCH_DEPTH; depth += 1) {
     const candidate = join(dir, 'host', 'target', 'release', binaryName);
 
-    if (existsSync(candidate)) return candidate;
+    if (existsSync(candidate)) {
+      if (fromUrl === import.meta.url) cachedDefaultHostBinary = candidate;
+
+      return candidate;
+    }
 
     const parent = dirname(dir);
 
@@ -97,6 +111,17 @@ export function resolveHostBinaryPath(fromUrl: string | URL = import.meta.url): 
   }
 
   return join(startDir, '..', '..', '..', 'host', 'target', 'release', binaryName);
+}
+
+function parseDeviceListOutput(raw: string): AudioDeviceInfo | undefined {
+  const parsed = decodeDeviceList(raw.trim());
+
+  if (Option.isNone(parsed)) return undefined;
+
+  return {
+    inputName: parsed.value.input?.name ?? 'System default',
+    outputName: parsed.value.output?.name ?? 'System default',
+  };
 }
 
 export function listAudioDevices(binaryPath = resolveHostBinaryPath()): AudioDeviceInfo | undefined {
@@ -109,17 +134,26 @@ export function listAudioDevices(binaryPath = resolveHostBinaryPath()): AudioDev
       stdio: ['ignore', 'pipe', 'ignore'],
     });
 
-    const parsed = Schema.decodeUnknownOption(Schema.fromJsonString(DeviceListSchema))(raw.trim());
-
-    if (Option.isNone(parsed)) return undefined;
-
-    return {
-      inputName: parsed.value.input?.name ?? 'System default',
-      outputName: parsed.value.output?.name ?? 'System default',
-    };
+    return parseDeviceListOutput(raw);
   } catch {
     return undefined;
   }
+}
+
+export function listAudioDevicesAsync(binaryPath = resolveHostBinaryPath()): Promise<AudioDeviceInfo | undefined> {
+  if (!existsSync(binaryPath)) return Promise.resolve(undefined);
+
+  return new Promise(resolve => {
+    execFile(binaryPath, ['--list-devices'], { encoding: 'utf8', timeout: 2000 }, (error, stdout) => {
+      if (error) {
+        resolve(undefined);
+
+        return;
+      }
+
+      resolve(parseDeviceListOutput(stdout));
+    });
+  });
 }
 
 export interface StartAudioHostOptions {
@@ -156,7 +190,7 @@ export function startAudioHost(options: StartAudioHostOptions): Promise<AudioHos
     let closed = false;
     let lastError: string | undefined;
     let stderrBuffer = '';
-    let remainder = Buffer.alloc(0);
+    let remainder: Buffer = EMPTY_BUFFER;
     let heldPlayback: Buffer[] = [];
     const startupWarnings: DeviceWarning[] = [];
     let stdinBlocked = false;
@@ -222,7 +256,10 @@ export function startAudioHost(options: StartAudioHostOptions): Promise<AudioHos
       },
       writePlayback(pcm24k) {
         if (closed || pcm24k.byteLength === 0 || !child.stdin?.writable) return;
-        const chunk = Buffer.from(pcm24k);
+
+        const chunk = Buffer.isBuffer(pcm24k)
+          ? pcm24k
+          : Buffer.from(pcm24k.buffer, pcm24k.byteOffset, pcm24k.byteLength);
 
         if (stdinBlocked) {
           heldPlayback.push(chunk);
@@ -244,7 +281,7 @@ export function startAudioHost(options: StartAudioHostOptions): Promise<AudioHos
         if (closed) return;
         closed = true;
         heldPlayback = [];
-        remainder = Buffer.alloc(0);
+        remainder = EMPTY_BUFFER;
         events.removeAllListeners();
 
         try { control?.destroy(); } catch { /* already closed */ }
@@ -281,7 +318,7 @@ export function startAudioHost(options: StartAudioHostOptions): Promise<AudioHos
         offset += CAPTURE_FRAME_BYTES;
       }
 
-      remainder = offset < combined.byteLength ? Buffer.from(combined.subarray(offset)) : Buffer.alloc(0);
+      remainder = offset < combined.byteLength ? Buffer.from(combined.subarray(offset)) : EMPTY_BUFFER;
     });
 
     child.stderr?.on('data', (chunk: Buffer) => {

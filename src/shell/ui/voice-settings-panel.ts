@@ -2,7 +2,7 @@ import { Effect, Option } from 'effect';
 import { THINKING_LEVELS, type ThinkingLevel } from '../../core/live-interactions.ts';
 import { DUPLEX_STYLES, effectiveBasePrompt, storedBasePrompt, type DuplexStyle } from '../../core/prompt.ts';
 import { GEMINI_VOICES, VOICE_MODES, capabilitiesForMode, type VoiceMode } from '../../core/session.ts';
-import { listAudioDevices, type AudioDeviceInfo } from '../audio-client.ts';
+import { listAudioDevicesAsync, type AudioDeviceInfo } from '../audio-client.ts';
 import {
   DEFAULT_SETTINGS,
   DEFAULT_SETTINGS_PATH,
@@ -333,7 +333,7 @@ export async function showVoiceSettings(
   for (const diagnostic of loaded.diagnostics) ui.notify(diagnostic, 'warning');
   const draft = draftFrom(loaded.settings);
   const original: SaveablePreferences = { ...draft };
-  const detectedDevices = (options.listDevices ?? listAudioDevices)();
+  const detectedDevices = options.listDevices ? options.listDevices() : await listAudioDevicesAsync();
 
   for (;;) {
     const caps = capabilitiesForMode(draft.mode, draft.model || undefined);

@@ -278,7 +278,7 @@ fn run(config: RunConfig) -> ExitCode {
             while !shared.stopped() {
                 match playout.feed() {
                     Ok(true) => {}
-                    Ok(false) => std::thread::sleep(Duration::from_millis(2)),
+                    Ok(false) => playout.wait_for_work(Duration::from_millis(5)),
                     Err(message) => {
                         shared.fail(message);
                         break;
@@ -372,6 +372,7 @@ fn run(config: RunConfig) -> ExitCode {
         }
     };
     shared.stop.store(true, Ordering::Release);
+    playout.wake();
     let _ = feeder.join();
     drop(devices);
     code

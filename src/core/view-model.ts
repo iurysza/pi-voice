@@ -1,4 +1,5 @@
 import { visibleCaptionLines, type CaptionState, type DisplayCaptionLine } from './captions.ts';
+import { pcm16Peak } from './live-interactions.ts';
 import { estimateSessionUsd, type SessionState } from './session.ts';
 import type { TaskLedgerState } from './task-ledger.ts';
 
@@ -56,20 +57,42 @@ const BRAILLE_LEFT_MASK: readonly [number, number, number, number] = [0x04, 0x06
 
 const BRAILLE_RIGHT_MASK: readonly [number, number, number, number] = [0x20, 0x30, 0xb0, 0xb8];
 
+const BRAILLE_GLYPHS: readonly string[] = (() => {
+  const table: string[] = [];
+
+  for (let left = 0; left < 4; left += 1) {
+    for (let right = 0; right < 4; right += 1) {
+      table.push(String.fromCodePoint(BRAILLE_BASE | (BRAILLE_LEFT_MASK[left] ?? 0x04) | (BRAILLE_RIGHT_MASK[right] ?? 0x20)));
+    }
+  }
+
+  return table;
+})();
+
+const QUIET_BRAILLE_CELL: BrailleCell = Object.freeze({ glyph: BRAILLE_QUIET_GLYPH, active: false });
+
+const EMPTY_BRAILLE_CELLS: readonly BrailleCell[] = Object.freeze([]);
+
+const EMPTY_HISTORY: readonly number[] = Object.freeze([]);
+
+const EMPTY_LEVELS: AudioLevels = Object.freeze({ micHistory: EMPTY_HISTORY, speakerHistory: EMPTY_HISTORY });
+
 export function quantizeWaveformLevel(value: number): WaveformLevel {
-  const clamped = Number.isFinite(value) ? Math.min(255, Math.max(0, Math.round(value))) : 0;
+  if (!Number.isFinite(value) || value <= 0) return 0;
 
-  if (clamped === 0) return 0;
+  const rounded = value >= 255 ? 255 : Math.round(value);
 
-  if (clamped <= 85) return 1;
+  if (rounded === 0) return 0;
 
-  if (clamped <= 170) return 2;
+  if (rounded <= 85) return 1;
+
+  if (rounded <= 170) return 2;
 
   return 3;
 }
 
 export function brailleWaveformGlyph(left: WaveformLevel, right: WaveformLevel): string {
-  return String.fromCodePoint(BRAILLE_BASE | BRAILLE_LEFT_MASK[left] | BRAILLE_RIGHT_MASK[right]);
+  return BRAILLE_GLYPHS[(left << 2) | right] ?? BRAILLE_QUIET_GLYPH;
 }
 
 export function buildBrailleWaveform(
@@ -80,26 +103,37 @@ export function buildBrailleWaveform(
 ): readonly BrailleCell[] {
   const count = Math.max(0, Math.floor(cellCount));
 
-  if (count === 0) return [];
+  if (count === 0) return EMPTY_BRAILLE_CELLS;
+
+  const cells: BrailleCell[] = [];
 
   if (flat) {
-    return Array.from({ length: count }, () => ({ glyph: BRAILLE_QUIET_GLYPH, active: false }));
+    for (let index = 0; index < count; index += 1) cells.push(QUIET_BRAILLE_CELL);
+
+    return cells;
   }
 
   const sampleCount = count * 2;
-  const tail = samples.slice(-sampleCount);
-  const padded = [...Array<number>(sampleCount - tail.length).fill(0), ...tail];
-  const ordered = direction === 'rtl' ? [...padded].reverse() : padded;
-  const cells: BrailleCell[] = [];
+  const len = samples.length;
+  const tailLen = Math.min(len, sampleCount);
+  const tailStart = len - tailLen;
+  const padLen = sampleCount - tailLen;
 
   for (let index = 0; index < count; index += 1) {
-    const left = quantizeWaveformLevel(ordered[index * 2] ?? 0);
-    const right = quantizeWaveformLevel(ordered[index * 2 + 1] ?? 0);
+    const pos0 = index * 2;
+    const pos1 = pos0 + 1;
+    const p0 = direction === 'rtl' ? sampleCount - 1 - pos0 : pos0;
+    const p1 = direction === 'rtl' ? sampleCount - 1 - pos1 : pos1;
+    const s0 = p0 < padLen ? 0 : (samples[tailStart + p0 - padLen] ?? 0);
+    const s1 = p1 < padLen ? 0 : (samples[tailStart + p1 - padLen] ?? 0);
+    const left = quantizeWaveformLevel(s0);
+    const right = quantizeWaveformLevel(s1);
 
-    cells.push({
-      glyph: brailleWaveformGlyph(left, right),
-      active: left > 0 || right > 0,
-    });
+    cells.push(
+      left === 0 && right === 0
+        ? QUIET_BRAILLE_CELL
+        : { glyph: BRAILLE_GLYPHS[(left << 2) | right] ?? BRAILLE_QUIET_GLYPH, active: true },
+    );
   }
 
   return cells;
@@ -124,45 +158,71 @@ export interface AudioLevels {
 }
 
 export function emptyAudioLevels(): AudioLevels {
-  return { micHistory: [], speakerHistory: [] };
+  return EMPTY_LEVELS;
 }
 
 export function peakOf(pcm: Uint8Array): number {
-  const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength);
-  let peak = 0;
-
-  for (let offset = 0; offset + 1 < pcm.byteLength; offset += 2) {
-    const magnitude = Math.abs(view.getInt16(offset, true));
-
-    if (magnitude > peak) peak = magnitude;
-  }
-
-  return Math.min(1, peak / 32767);
+  return Math.min(1, pcm16Peak(pcm) / 32767);
 }
 
 export function intensity(peak: number): number {
   const scaled = ((peak - METER_FLOOR) / (METER_FULL_SCALE - METER_FLOOR)) * 255;
 
-  if (!Number.isFinite(scaled)) return 0;
+  if (!Number.isFinite(scaled) || scaled <= 0) return 0;
 
-  return Math.min(255, Math.max(0, Math.round(scaled)));
+  return scaled >= 255 ? 255 : Math.round(scaled);
+}
+
+function isAllZero(history: readonly number[]): boolean {
+  for (let index = 0; index < history.length; index += 1) {
+    if (history[index] !== 0) return false;
+  }
+
+  return true;
 }
 
 function pushLevel(history: readonly number[], value: number): readonly number[] {
-  return [...history, value].slice(-LEVEL_HISTORY_MAX);
-}
+  if (value === 0 && isAllZero(history)) return history;
 
-function unchangedLevels(before: readonly number[], after: readonly number[]): boolean {
-  if (after.at(-1) === 0 && before.every(value => value === 0)) return true;
+  const len = history.length;
 
-  return before.length === after.length && before.every((value, index) => value === after[index]);
+  if (len === LEVEL_HISTORY_MAX && history[0] === value) {
+    let constant = true;
+
+    for (let index = 1; index < len; index += 1) {
+      if (history[index] !== value) {
+        constant = false;
+        break;
+      }
+    }
+
+    if (constant) return history;
+  }
+
+  if (len < LEVEL_HISTORY_MAX) {
+    const next: number[] = [];
+
+    for (let index = 0; index < len; index += 1) next.push(history[index] ?? 0);
+    next.push(value);
+
+    return next;
+  }
+
+  const next: number[] = [];
+
+  for (let index = 1; index < LEVEL_HISTORY_MAX; index += 1) next.push(history[index] ?? 0);
+  next.push(value);
+
+  return next;
 }
 
 export function sampleAudioLevels(levels: AudioLevels, micPeak: number, speakerPeak: number): AudioLevels {
-  const micHistory = pushLevel(levels.micHistory, intensity(micPeak));
-  const speakerHistory = pushLevel(levels.speakerHistory, intensity(speakerPeak));
+  const micVal = intensity(micPeak);
+  const speakerVal = intensity(speakerPeak);
+  const micHistory = pushLevel(levels.micHistory, micVal);
+  const speakerHistory = pushLevel(levels.speakerHistory, speakerVal);
 
-  if (unchangedLevels(levels.micHistory, micHistory) && unchangedLevels(levels.speakerHistory, speakerHistory)) {
+  if (micHistory === levels.micHistory && speakerHistory === levels.speakerHistory) {
     return levels;
   }
 

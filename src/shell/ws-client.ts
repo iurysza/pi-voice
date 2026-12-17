@@ -5,6 +5,7 @@ import { Predicate, Redacted } from 'effect';
 import {
   decodeServerMessage,
   encodeAudioAppend,
+  encodeAudioAppendJson,
   encodeContextText,
   encodeFunctionResult,
   encodeInteractionComplete,
@@ -69,7 +70,7 @@ function socketPayloadText(value: unknown): string {
 
   if (Buffer.isBuffer(value)) return value.toString('utf8');
 
-  if (value instanceof Uint8Array) return Buffer.from(value).toString('utf8');
+  if (value instanceof Uint8Array) return Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('utf8');
 
   if (Predicate.isObject(value) && Predicate.hasProperty(value, 'data')) {
     return socketPayloadText(value.data);
@@ -104,7 +105,13 @@ function parseTransportError(value: unknown): string {
   return 'Voice WebSocket connection failed.';
 }
 
-type WebSocketConstructor = new (url: string, options: { readonly headers: Readonly<Record<string, string>> }) => HeaderSocket;
+type WebSocketConstructor = new (
+  url: string,
+  options: {
+    readonly headers: Readonly<Record<string, string>>;
+    readonly perMessageDeflate?: boolean;
+  },
+) => HeaderSocket;
 
 const require = createRequire(import.meta.url);
 
@@ -112,11 +119,12 @@ let cachedWebSocket: WebSocketConstructor | undefined;
 
 export const defaultCreateSocket: CreateSocket = (url, options) => {
   if (!cachedWebSocket) {
-    // SAFETY: `ws` ships without bundled .d.ts; its default export is the WebSocket constructor accepting (url, { headers }).
+    // SAFETY: `ws` ships without bundled .d.ts; its default export is the WebSocket constructor accepting (url, { headers, perMessageDeflate }).
     cachedWebSocket = require('ws') as WebSocketConstructor;
   }
 
-  return new cachedWebSocket(url, { headers: { ...options.headers } });
+  // Disable permessage-deflate: base64 PCM audio is incompressible and wastes CPU in zlib.
+  return new cachedWebSocket(url, { headers: { ...options.headers }, perMessageDeflate: false });
 };
 
 export interface LiveWsClientOptions {
@@ -234,7 +242,7 @@ export function createLiveWsClient(options: LiveWsClientOptions): LiveSessionPor
     },
     sendAudio(pcm16k) {
       if (disposed || !ready || !socket || pcm16k.byteLength === 0) return;
-      writeRaw(socket, JSON.stringify(encodeAudioAppend(pcm16k)));
+      writeRaw(socket, encodeAudioAppendJson(pcm16k));
     },
     sendToolResult(callId, name, result, isError) {
       sendControl(encodeFunctionResult(callId, name, result, isError));

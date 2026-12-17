@@ -4,14 +4,15 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use std::time::Instant;
 
 use crate::buffers::BLOCK;
 use crate::buffers::Buffers;
-use crate::buffers::Frame;
 use crate::buffers::FramePacker;
 use crate::processing::WIRE_RATE;
 use crate::resample::Stream;
@@ -73,6 +74,7 @@ struct Feeder {
 
 pub struct Playout {
     feeder: Mutex<Feeder>,
+    wake: Condvar,
     buffers: Arc<Buffers>,
     rate: u32,
     max_playout_ms: Option<u32>,
@@ -91,7 +93,7 @@ impl Playout {
     ) -> Result<Self, String> {
         Ok(Self {
             feeder: Mutex::new(Feeder {
-                pending: VecDeque::new(),
+                pending: VecDeque::with_capacity(16_384),
                 stream: Stream::new_adjustable(WIRE_RATE, output_rate, MAX_PLAYOUT_RELATIVE_RATIO)
                     .map_err(str::to_string)?,
                 packer: FramePacker::default(),
@@ -102,8 +104,9 @@ impl Playout {
                 discontinuity_next: false,
                 fade_in_pos: 0,
                 samples: Vec::with_capacity(FEED_BYTES / 2),
-                resampled: Vec::new(),
+                resampled: Vec::with_capacity(4_096),
             }),
+            wake: Condvar::new(),
             buffers,
             rate: output_rate,
             max_playout_ms,
@@ -133,12 +136,13 @@ impl Playout {
             return;
         }
 
-        // Phase 1: Drop 20 ms digital-silence chunks (peak <= 16) from pending first.
+        // Phase 1: Drop 20 ms digital-silence chunks (peak <= 16) from pending first (in-place, zero alloc).
         let mut excess = total_bytes.saturating_sub(soft_cap_bytes);
         if feeder.pending.len() >= FEED_BYTES {
             let full_chunks = feeder.pending.len() / FEED_BYTES;
+            let total_len = feeder.pending.len();
             let contiguous = feeder.pending.make_contiguous();
-            let mut kept = Vec::with_capacity(contiguous.len());
+            let mut write_pos = 0usize;
             let mut dropped_any = false;
             let mut saw_speech_before_drop = false;
             let mut dropped_after_speech = false;
@@ -157,13 +161,19 @@ impl Playout {
                     if !is_silence {
                         saw_speech_before_drop = true;
                     }
-                    kept.extend_from_slice(chunk);
+                    if write_pos != start {
+                        contiguous.copy_within(start..start + FEED_BYTES, write_pos);
+                    }
+                    write_pos += FEED_BYTES;
                 }
             }
             if dropped_any {
-                kept.extend_from_slice(&contiguous[full_chunks * FEED_BYTES..]);
-                feeder.pending.clear();
-                feeder.pending.extend(kept);
+                let tail_start = full_chunks * FEED_BYTES;
+                let tail_len = total_len - tail_start;
+                if tail_len > 0 && write_pos != tail_start {
+                    contiguous.copy_within(tail_start..total_len, write_pos);
+                }
+                feeder.pending.truncate(write_pos + tail_len);
                 if dropped_after_speech {
                     feeder.discontinuity_next = true;
                 }
@@ -217,10 +227,27 @@ impl Playout {
         if let Some(cap_ms) = self.max_playout_ms {
             self.trim_excess(&mut feeder, cap_ms);
         }
+        drop(feeder);
+        self.wake.notify_one();
     }
 
     pub fn end(&self) {
         self.lock().eof = true;
+        self.wake.notify_one();
+    }
+
+    /// Wakes the feeder thread immediately (used on shutdown).
+    pub fn wake(&self) {
+        self.wake.notify_all();
+    }
+
+    /// Sleeps until new stdin audio arrives, flush/EOF happens, or `timeout` elapses.
+    pub fn wait_for_work(&self, timeout: Duration) {
+        let guard = self.lock();
+        let _ = self
+            .wake
+            .wait_timeout(guard, timeout)
+            .unwrap_or_else(PoisonError::into_inner);
     }
 
     /// Moves at most one feed step into the playback queue.
@@ -289,41 +316,45 @@ impl Playout {
             }
             let take = feeder.pending.len().min(FEED_BYTES) & !1;
             feeder.samples.clear();
-            let bytes: Vec<u8> = feeder.pending.drain(..take).collect();
-            let (pairs, _) = bytes.as_chunks::<2>();
-            feeder.samples.extend(pairs.iter().map(|p| {
+            let mut raw_buf = [0u8; FEED_BYTES];
+            {
+                let (s1, s2) = feeder.pending.as_slices();
+                let first = s1.len().min(take);
+                raw_buf[..first].copy_from_slice(&s1[..first]);
+                if first < take {
+                    raw_buf[first..take].copy_from_slice(&s2[..take - first]);
+                }
+            }
+            feeder.pending.drain(..take);
+            let (pairs, _) = raw_buf[..take].as_chunks::<2>();
+            for p in pairs {
                 let mut sample = f32::from(i16::from_le_bytes(*p)) / 32768.0;
                 if feeder.fade_in_pos < WIRE_FADE_IN_SAMPLES {
                     feeder.fade_in_pos += 1;
                     sample *= feeder.fade_in_pos as f32 / WIRE_FADE_IN_SAMPLES as f32;
                 }
-                sample
-            }));
+                feeder.samples.push(sample);
+            }
             feeder
                 .stream
                 .push(&feeder.samples)
                 .map_err(str::to_string)?;
             feeder.resampled.clear();
             feeder.stream.drain_into(&mut feeder.resampled);
-            let generation = self.buffers.epoch.load(Ordering::Acquire);
-            for chunk in feeder.resampled.chunks(BLOCK) {
+            if !feeder.resampled.is_empty() {
+                let generation = self.buffers.epoch.load(Ordering::Acquire);
                 let discontinuity = std::mem::take(&mut feeder.discontinuity_next);
-                let mut frame = Frame {
-                    samples: [0.0; BLOCK],
-                    len: chunk.len(),
-                    at: Instant::now(),
-                    generation,
-                    seq: 0,
-                    discontinuity,
-                };
-                frame.samples[..chunk.len()].copy_from_slice(chunk);
                 self.buffers
                     .queued
-                    .fetch_add(frame.len as u32, Ordering::AcqRel);
-                if !feeder
-                    .packer
-                    .push_playback(frame, f64::from(self.rate), &self.buffers)
-                {
+                    .fetch_add(feeder.resampled.len() as u32, Ordering::AcqRel);
+                if !feeder.packer.push_playback_slice(
+                    &feeder.resampled,
+                    Instant::now(),
+                    f64::from(self.rate),
+                    generation,
+                    discontinuity,
+                    &self.buffers,
+                ) {
                     return Err("speaker queue overflow".into());
                 }
             }
@@ -356,6 +387,8 @@ impl Playout {
         while let Some(frame) = self.buffers.playback.pop() {
             self.buffers.release(frame.len);
         }
+        drop(feeder);
+        self.wake.notify_one();
     }
 
     /// Stdin ended, everything was handed over and the device played it.
@@ -818,5 +851,32 @@ mod tests {
             max_trim_step < 0.02,
             "step discontinuity across trim crossfade: max_step={max_trim_step}"
         );
+    }
+
+    #[test]
+    fn fill_mono_batches_release_with_exact_queued_accounting_and_fade_continuity() {
+        let (buffers, playout) = setup();
+        let mut playback = Playback::default();
+        playout.write(&constant_pcm(12_000, 120));
+        playout.end();
+        while playout.feed().unwrap() {}
+
+        let mut block = [0.0f32; BLOCK];
+        let mut wave = Vec::new();
+        for _ in 0..40 {
+            playback.fill_mono(&buffers, &mut block);
+            wave.extend_from_slice(&block);
+        }
+
+        assert_eq!(buffers.queued.load(Ordering::Acquire), 0);
+        assert!(playout.finished());
+        let mut prev = 0.0f32;
+        let mut max_step = 0.0f32;
+        for &s in &wave {
+            max_step = max_step.max((s - prev).abs());
+            prev = s;
+        }
+        assert!(prev.abs() < 1e-6);
+        assert!(max_step < 0.015, "fill_mono step discontinuity: {max_step}");
     }
 }

@@ -60,6 +60,8 @@ pub struct Processor {
     capture_block: usize,
     out: Stream,
     pending: Vec<f32>,
+    apm_in: [f32; APM_BLOCK],
+    apm_out: [f32; APM_BLOCK],
     render_delay: i64,
 }
 
@@ -125,7 +127,9 @@ impl Processor {
             frame_ms,
             capture_block,
             out: Stream::new(APM_RATE, capture_rate)?,
-            pending: Vec::new(),
+            pending: Vec::with_capacity(capture_block * 2),
+            apm_in: [0.0; APM_BLOCK],
+            apm_out: [0.0; APM_BLOCK],
             render_delay: 0,
         })
     }
@@ -152,10 +156,9 @@ impl Processor {
         now: impl Fn() -> Instant,
     ) -> Result<()> {
         self.render.push(frame)?;
-        while let Some((at, input)) = self.render.next() {
-            let mut output = [0.0; APM_BLOCK];
+        while let Some(at) = self.render.next_into(&mut self.apm_in) {
             self.apm
-                .process_render_f32(&[&input], &mut [&mut output])
+                .process_render_f32(&[&self.apm_in], &mut [&mut self.apm_out])
                 .map_err(|_| "voice echo reference failed")?;
             self.render_delay = compute_render_delay_ms(at, now());
         }
@@ -190,7 +193,7 @@ impl Processor {
             self.reset()?;
         }
         self.capture.push(frame)?;
-        while let Some((at, input)) = self.capture.next() {
+        while let Some(at) = self.capture.next_into(&mut self.apm_in) {
             let capture_age = now().saturating_duration_since(at);
             if capture_age > MAX_PROCESSING_DELAY {
                 return Err("voice processing fell behind");
@@ -199,24 +202,30 @@ impl Processor {
             self.apm
                 .set_stream_delay_ms(delay_ms)
                 .map_err(|_| "invalid voice echo delay")?;
-            let mut output = [0.0; APM_BLOCK];
             self.apm
-                .process_capture_f32(&[&input], &mut [&mut output])
+                .process_capture_f32(&[&self.apm_in], &mut [&mut self.apm_out])
                 .map_err(|_| "voice capture processing failed")?;
-            if output.iter().any(|sample| !sample.is_finite()) {
+            if self.apm_out.iter().any(|sample| !sample.is_finite()) {
                 return Err("invalid processed voice audio");
             }
-            self.out.push(&output)?;
+            self.out.push(&self.apm_out)?;
             self.out.drain_into(&mut self.pending);
-            while self.pending.len() >= self.capture_block {
+            let blocks = self.pending.len() / self.capture_block;
+            if blocks > 0 {
+                let consume = blocks * self.capture_block;
                 if muted {
-                    self.pending.drain(..self.capture_block);
-                    out.resize(out.len() + self.capture_block * 2, 0);
+                    out.resize(out.len() + consume * 2, 0);
                 } else {
-                    for sample in self.pending.drain(..self.capture_block) {
+                    out.reserve(consume * 2);
+                    for &sample in &self.pending[..consume] {
                         let value = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
                         out.extend_from_slice(&value.to_le_bytes());
                     }
+                }
+                if consume == self.pending.len() {
+                    self.pending.clear();
+                } else {
+                    self.pending.drain(..consume);
                 }
             }
         }

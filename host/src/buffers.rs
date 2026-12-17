@@ -72,12 +72,48 @@ impl FramePacker {
 
     /// Returns false when the queue rejected a full block.
     pub fn push(&mut self, frame: Frame, rate: f64, queue: &ArrayQueue<Frame>) -> bool {
-        self.push_inner(frame, rate, queue, None)
+        self.push_inner(frame, rate, queue)
     }
 
-    /// Packs and enqueues playback frames with monotonic sequence numbers.
-    pub fn push_playback(&mut self, frame: Frame, rate: f64, buffers: &Buffers) -> bool {
-        self.push_inner(frame, rate, &buffers.playback, Some(&buffers.next_seq))
+    /// Packs and enqueues playback samples directly from a slice without an intermediate `Frame`.
+    pub fn push_playback_slice(
+        &mut self,
+        samples: &[f32],
+        at: Instant,
+        rate: f64,
+        generation: u64,
+        mut discontinuity: bool,
+        buffers: &Buffers,
+    ) -> bool {
+        let mut offset = 0;
+        while offset < samples.len() {
+            let partial = self.frame.get_or_insert_with(|| Frame {
+                samples: [0.0; BLOCK],
+                len: 0,
+                at: at + Duration::from_secs_f64(offset as f64 / rate),
+                generation,
+                seq: 0,
+                discontinuity: false,
+            });
+            if discontinuity {
+                partial.discontinuity = true;
+                discontinuity = false;
+            }
+            let count = (BLOCK - partial.len).min(samples.len() - offset);
+            partial.samples[partial.len..partial.len + count]
+                .copy_from_slice(&samples[offset..offset + count]);
+            partial.len += count;
+            offset += count;
+            if partial.len == BLOCK
+                && let Some(mut full) = self.frame.take()
+            {
+                full.seq = buffers.next_seq.fetch_add(1, Ordering::AcqRel);
+                if buffers.playback.push(full).is_err() {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn push_inner(
@@ -85,7 +121,6 @@ impl FramePacker {
         frame: Frame,
         rate: f64,
         queue: &ArrayQueue<Frame>,
-        next_seq: Option<&AtomicU64>,
     ) -> bool {
         let mut offset = 0;
         let mut discontinuity = frame.discontinuity;
@@ -108,14 +143,10 @@ impl FramePacker {
             partial.len += count;
             offset += count;
             if partial.len == BLOCK
-                && let Some(mut full) = self.frame.take()
+                && let Some(full) = self.frame.take()
+                && queue.push(full).is_err()
             {
-                if let Some(counter) = next_seq {
-                    full.seq = counter.fetch_add(1, Ordering::AcqRel);
-                }
-                if queue.push(full).is_err() {
-                    return false;
-                }
+                return false;
             }
         }
         true
@@ -215,9 +246,112 @@ pub struct Playback {
 }
 
 impl Playback {
+    /// Fills `dst` with up to `dst.len()` playback samples, loading `epoch` and releasing
+    /// `queued` once per block instead of per sample (cuts 48k/s atomic CAS down to ~187/s).
+    pub fn fill_mono(&mut self, buffers: &Buffers, dst: &mut [f32]) {
+        let epoch = buffers.epoch.load(Ordering::Acquire);
+        let mut released: usize = 0;
+
+        for slot in dst.iter_mut() {
+            if let Some(frame) = &self.frame {
+                if frame.generation != epoch {
+                    buffers.release(released + frame.len.saturating_sub(self.offset));
+                    released = 0;
+                    self.frame = None;
+                    self.expected_seq = None;
+                } else if self.offset == frame.len {
+                    self.frame = None;
+                }
+            }
+            if self.frame.is_none() {
+                for _ in 0..buffers.playback.capacity() {
+                    let Some(frame) = buffers.playback.pop() else {
+                        break;
+                    };
+                    if frame.generation == epoch && frame.len > 0 {
+                        let discontinuous = self.expected_seq.is_none()
+                            || self.last_epoch != epoch
+                            || self.expected_seq != Some(frame.seq)
+                            || frame.discontinuity
+                            || self.fade_out_pos < self.fade_out_len;
+                        if discontinuous {
+                            self.fade_out_pos = 0;
+                            self.fade_out_len = 0;
+                            self.fade_in_from = self.last_sample;
+                            self.fade_in_pos = 0;
+                            self.fade_in_len = fade_samples(buffers.output_rate);
+                        }
+                        self.last_epoch = epoch;
+                        self.expected_seq = Some(frame.seq.wrapping_add(1));
+                        self.frame = Some(frame);
+                        self.offset = 0;
+                        break;
+                    } else {
+                        released += frame.len;
+                    }
+                }
+            }
+
+            let Some(frame) = self.frame.as_ref() else {
+                self.expected_seq = None;
+                self.fade_in_pos = 0;
+                self.fade_in_len = 0;
+                if self.fade_out_pos >= self.fade_out_len && self.last_sample.abs() > 1e-6 {
+                    self.fade_out_from = self.last_sample;
+                    self.fade_out_pos = 0;
+                    self.fade_out_len = fade_samples(buffers.output_rate);
+                }
+                if self.fade_out_pos < self.fade_out_len {
+                    self.fade_out_pos += 1;
+                    let remaining = 1.0 - (self.fade_out_pos as f32 / self.fade_out_len as f32);
+                    let sample = self.fade_out_from * remaining;
+                    self.last_sample = sample;
+                    if self.fade_out_pos >= self.fade_out_len {
+                        self.fade_out_pos = 0;
+                        self.fade_out_len = 0;
+                        self.last_sample = 0.0;
+                    }
+                    *slot = sample;
+                } else {
+                    self.last_sample = 0.0;
+                    *slot = 0.0;
+                }
+                continue;
+            };
+
+            let raw = frame.samples[self.offset];
+            self.offset += 1;
+            released += 1;
+            let clean = if raw.is_finite() {
+                raw.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            let out = if self.fade_in_pos < self.fade_in_len {
+                self.fade_in_pos += 1;
+                let t = self.fade_in_pos as f32 / self.fade_in_len as f32;
+                let mixed = self.fade_in_from * (1.0 - t) + clean * t;
+                if self.fade_in_pos >= self.fade_in_len {
+                    self.fade_in_pos = 0;
+                    self.fade_in_len = 0;
+                }
+                mixed
+            } else {
+                clean
+            };
+            self.last_sample = out;
+            *slot = out;
+        }
+
+        if released > 0 {
+            buffers.release(released);
+        }
+    }
+
     /// Next sample to play, or None once silent on underrun or after a flush emptied the queue.
     /// Applies a 5 ms linear fade-out on underrun/flush and a 5 ms linear crossfade/fade-in
     /// on start, resume, flush recovery, or trim discontinuities so transitions never click.
+    #[cfg(test)]
     pub fn next(&mut self, buffers: &Buffers) -> Option<f32> {
         let epoch = buffers.epoch.load(Ordering::Acquire);
         if let Some(frame) = &self.frame {

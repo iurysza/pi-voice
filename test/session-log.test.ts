@@ -61,7 +61,7 @@ test('sanitizeSessionId and resolveSessionLogPath correlate Pi sessions safely a
   });
 });
 
-test('createVoiceSessionLogger creates 0o700 dir / 0o600 file, appends multiple runs, and emits finalized transcripts only', t => {
+test('createVoiceSessionLogger creates 0o700 dir / 0o600 file, appends multiple runs, and emits finalized transcripts only', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-session-log-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const logDir = path.join(root, 'nested', 'sessions');
@@ -126,6 +126,7 @@ test('createVoiceSessionLogger creates 0o700 dir / 0o600 file, appends multiple 
   const run2 = createVoiceSessionLogger({ piSessionId: 'sess-alpha', logDir, now: () => clock });
   assert.equal(run2.logPath, run1.logPath);
   run2.log({ event: 'mic_toggle', muted: true });
+  await run2.close();
 
   if (process.platform !== 'win32') {
     assert.equal(fs.statSync(logDir).mode & 0o777, 0o700);
@@ -160,7 +161,7 @@ test('createVoiceSessionLogger creates 0o700 dir / 0o600 file, appends multiple 
   assert.equal(usage.thinkingOutputTokens, 40);
 });
 
-test('createVoiceSessionLogger redacts secrets/audio blobs, bounds giant payloads, and is fail-safe on fs errors', t => {
+test('createVoiceSessionLogger redacts secrets/audio blobs, bounds giant payloads, and is fail-safe on fs errors', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-log-hygiene-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
@@ -192,6 +193,8 @@ test('createVoiceSessionLogger redacts secrets/audio blobs, bounds giant payload
       rawBase64: giantBase64,
     },
   });
+
+  await logger.close();
 
   const raw = fs.readFileSync(logger.logPath, 'utf8');
   assert.equal(raw.includes(fakeApiKey), false);
@@ -228,5 +231,6 @@ test('createVoiceSessionLogger redacts secrets/audio blobs, bounds giant payload
     broken.log({ event: 'mic_toggle', muted: false });
   });
 
+  await broken.flush();
   assert.equal(warnings.length, 1);
 });

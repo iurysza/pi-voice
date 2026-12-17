@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 import { Option, Predicate, Schema } from 'effect';
 
 export const GEMINI_INTERACTIONS_WS_URL = 'wss://generativelanguage.googleapis.com/v1beta/interactions/live';
@@ -59,88 +60,62 @@ export type WireEvent =
   | { readonly tag: 'requires_reconnection'; readonly reason: string }
   | { readonly tag: 'error'; readonly message: string; readonly fatal: boolean };
 
-const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const AUDIO_APPEND_PREFIX = '{"event_type":"input.audio.append","data":"';
 
-const BASE64_LOOKUP = (() => {
-  const table = new Int16Array(128).fill(-1);
+const AUDIO_APPEND_SUFFIX = '"}';
 
-  for (let index = 0; index < BASE64_ALPHABET.length; index += 1) {
-    table[BASE64_ALPHABET.charCodeAt(index)] = index;
-  }
+const OUTPUT_AUDIO_JSON_PREFIX = '{"event_type":"output.audio.append","data":"';
 
-  return table;
-})();
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+
+const EMPTY_EVENTS: readonly WireEvent[] = Object.freeze([]);
+
+const AUDIO_START_EVENTS: readonly WireEvent[] = Object.freeze([{ tag: 'audio_start' }]);
+
+const AUDIO_STOP_EVENTS: readonly WireEvent[] = Object.freeze([{ tag: 'audio_stop' }]);
+
+const INTERRUPTED_EVENTS: readonly WireEvent[] = Object.freeze([{ tag: 'interrupted' }]);
 
 export function encodeBase64(bytes: Uint8Array): string {
-  const length = bytes.length;
+  if (bytes.byteLength === 0) return '';
 
-  if (length === 0) return '';
-
-  const chunks: string[] = [];
-
-  for (let index = 0; index < length; index += 3) {
-    const a = bytes[index] ?? 0;
-    const b = index + 1 < length ? (bytes[index + 1] ?? 0) : 0;
-    const c = index + 2 < length ? (bytes[index + 2] ?? 0) : 0;
-    const triple = (a << 16) | (b << 8) | c;
-
-    chunks.push(
-      BASE64_ALPHABET[(triple >> 18) & 63] ?? 'A',
-      BASE64_ALPHABET[(triple >> 12) & 63] ?? 'A',
-      index + 1 < length ? (BASE64_ALPHABET[(triple >> 6) & 63] ?? 'A') : '=',
-      index + 2 < length ? (BASE64_ALPHABET[triple & 63] ?? 'A') : '=',
-    );
-  }
-
-  return chunks.join('');
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
 }
 
 export function decodeBase64(encoded: string): Uint8Array {
-  const cleaned = encoded.replace(/[\r\n\s]+/g, '');
+  if (encoded.length === 0) return new Uint8Array(0);
 
-  if (cleaned.length === 0) return new Uint8Array(0);
+  const buf = Buffer.from(encoded, 'base64');
 
-  let padding = 0;
-
-  if (cleaned.endsWith('==')) padding = 2;
-  else if (cleaned.endsWith('=')) padding = 1;
-
-  const outputLength = Math.max(0, Math.floor((cleaned.length * 3) / 4) - padding);
-  const output = new Uint8Array(outputLength);
-  let outIndex = 0;
-
-  for (let index = 0; index < cleaned.length; index += 4) {
-    const c0 = cleaned.charCodeAt(index);
-    const c1 = cleaned.charCodeAt(index + 1);
-    const c2 = cleaned.charCodeAt(index + 2);
-    const c3 = cleaned.charCodeAt(index + 3);
-
-    const v0 = c0 < 128 ? (BASE64_LOOKUP[c0] ?? 0) : 0;
-    const v1 = c1 < 128 ? (BASE64_LOOKUP[c1] ?? 0) : 0;
-    const v2 = c2 < 128 ? (BASE64_LOOKUP[c2] ?? 0) : 0;
-    const v3 = c3 < 128 ? (BASE64_LOOKUP[c3] ?? 0) : 0;
-
-    const triple = ((v0 < 0 ? 0 : v0) << 18)
-      | ((v1 < 0 ? 0 : v1) << 12)
-      | ((v2 < 0 ? 0 : v2) << 6)
-      | (v3 < 0 ? 0 : v3);
-
-    if (outIndex < outputLength) output[outIndex++] = (triple >> 16) & 0xff;
-
-    if (outIndex < outputLength) output[outIndex++] = (triple >> 8) & 0xff;
-
-    if (outIndex < outputLength) output[outIndex++] = triple & 0xff;
-  }
-
-  return output;
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
 }
 
 export function pcm16Peak(bytes: Uint8Array): number {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const sampleCount = bytes.byteLength >>> 1;
+
+  if (sampleCount === 0) return 0;
+
+  if (IS_LITTLE_ENDIAN && (bytes.byteOffset & 1) === 0) {
+    const samples = new Int16Array(bytes.buffer, bytes.byteOffset, sampleCount);
+    let min = 0;
+    let max = 0;
+
+    for (let index = 0; index < sampleCount; index += 1) {
+      const value = samples[index]!;
+
+      if (value > max) max = value;
+      else if (value < min) min = value;
+    }
+
+    return -min > max ? -min : max;
+  }
+
+  const end = sampleCount * 2;
   let peak = 0;
 
-  for (let offset = 0; offset + 1 < bytes.byteLength; offset += 2) {
-    const sample = Math.abs(view.getInt16(offset, true));
+  for (let offset = 0; offset < end; offset += 2) {
+    const raw = (bytes[offset] ?? 0) | ((bytes[offset + 1] ?? 0) << 8);
+    const sample = raw >= 0x8000 ? 0x10000 - raw : raw;
 
     if (sample > peak) peak = sample;
   }
@@ -225,6 +200,10 @@ export function encodeAudioAppend(pcm16k: Uint8Array): Json {
   return { event_type: 'input.audio.append', data: encodeBase64(pcm16k) };
 }
 
+export function encodeAudioAppendJson(pcm16k: Uint8Array): string {
+  return `${AUDIO_APPEND_PREFIX}${encodeBase64(pcm16k)}${AUDIO_APPEND_SUFFIX}`;
+}
+
 export function encodeContextText(text: string): Json {
   return { event_type: 'input', content: [{ type: 'text', text }] };
 }
@@ -255,7 +234,21 @@ export function classifyCloseMessage(code: number | undefined, reason: string | 
   return undefined;
 }
 
+function hasTranscriptControlChars(text: string): boolean {
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+
+    if (code === 0x0d || code === 0x7f || (code <= 0x1f && code !== 0x0a && code !== 0x09)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 function sanitizeTranscriptChunk(text: string): string {
+  if (!hasTranscriptControlChars(text)) return text;
+
   const normalized = text.replace(/\r\n?/g, '\n');
   let clean = '';
 
@@ -358,41 +351,90 @@ function parseFunctionArgs(raw: unknown): Readonly<Record<string, Json>> {
 }
 
 export function decodeServerMessage(rawJsonText: string): readonly WireEvent[] {
+  // Zero-parse fast path for canonical 40 ms audio append frames.
+  if (
+    rawJsonText.startsWith(OUTPUT_AUDIO_JSON_PREFIX)
+    && rawJsonText.endsWith('"}')
+    && rawJsonText.indexOf('"', OUTPUT_AUDIO_JSON_PREFIX.length) === rawJsonText.length - 2
+    && rawJsonText.indexOf('\\', OUTPUT_AUDIO_JSON_PREFIX.length) === -1
+  ) {
+    const b64 = rawJsonText.slice(OUTPUT_AUDIO_JSON_PREFIX.length, -2);
+
+    if (b64.length === 0) return EMPTY_EVENTS;
+    const pcm24k = decodeBase64(b64);
+
+    return pcm24k.byteLength > 0 ? [{ tag: 'audio_chunk', pcm24k, peak: pcm16Peak(pcm24k) }] : EMPTY_EVENTS;
+  }
+
   let raw: unknown;
 
   try {
     raw = JSON.parse(rawJsonText);
   } catch {
-    return [];
+    return EMPTY_EVENTS;
+  }
+
+  if (typeof raw !== 'object' || raw === null) return EMPTY_EVENTS;
+
+  const fast = raw as {
+    readonly event_type?: unknown;
+    readonly data?: unknown;
+    readonly transcript_id?: unknown;
+    readonly text?: unknown;
+    readonly transcription_type?: unknown;
+  };
+
+  if (typeof fast.event_type !== 'string') return EMPTY_EVENTS;
+
+  // Hot-path audio, interruption, step, and streaming transcript deltas bypass Effect Schema validation.
+  switch (fast.event_type) {
+    case 'output.audio.append': {
+      if (typeof fast.data !== 'string' || fast.data.length === 0) return EMPTY_EVENTS;
+      const pcm24k = decodeBase64(fast.data);
+
+      return pcm24k.byteLength > 0 ? [{ tag: 'audio_chunk', pcm24k, peak: pcm16Peak(pcm24k) }] : EMPTY_EVENTS;
+    }
+
+    case 'output.audio.start':
+      return AUDIO_START_EVENTS;
+    case 'output.audio.stop':
+      return AUDIO_STOP_EVENTS;
+    case 'output.interrupted':
+      return INTERRUPTED_EVENTS;
+    case 'output.transcript.delta': {
+      if (typeof fast.transcript_id !== 'string' || !fast.transcript_id || typeof fast.text !== 'string' || !fast.text) {
+        return EMPTY_EVENTS;
+      }
+
+      const clean = sanitizeTranscriptChunk(fast.text);
+
+      if (!clean) return EMPTY_EVENTS;
+
+      return [{
+        tag: 'transcript_delta',
+        transcriptId: fast.transcript_id,
+        text: clean,
+        interim: fast.transcription_type === 'interim',
+      }];
+    }
+
+    default:
+      if (fast.event_type.startsWith('step.')) return EMPTY_EVENTS;
+      break;
   }
 
   const parsed = decodeServerStruct(raw);
 
-  if (Option.isNone(parsed)) return [];
+  if (Option.isNone(parsed)) return EMPTY_EVENTS;
   const message = parsed.value;
-
-  if (message.event_type.startsWith('step.')) return [];
 
   switch (message.event_type) {
     case 'interaction.created':
       return [{ tag: 'created', interactionId: message.interaction_id ?? message.id ?? '' }];
     case 'interaction.connected':
       return [{ tag: 'connected', interactionId: message.interaction_id ?? message.id ?? '' }];
-    case 'output.audio.start':
-      return [{ tag: 'audio_start' }];
-    case 'output.audio.append': {
-      if (!message.data) return [];
-      const pcm24k = decodeBase64(message.data);
-
-      return pcm24k.byteLength > 0 ? [{ tag: 'audio_chunk', pcm24k, peak: pcm16Peak(pcm24k) }] : [];
-    }
-
-    case 'output.audio.stop':
-      return [{ tag: 'audio_stop' }];
-    case 'output.interrupted':
-      return [{ tag: 'interrupted' }];
     case 'output.transcript.start': {
-      if (!message.transcript_id) return [];
+      if (!message.transcript_id) return EMPTY_EVENTS;
 
       return [{
         tag: 'transcript_start',
@@ -401,22 +443,8 @@ export function decodeServerMessage(rawJsonText: string): readonly WireEvent[] {
       }];
     }
 
-    case 'output.transcript.delta': {
-      if (!message.transcript_id || !message.text) return [];
-      const clean = sanitizeTranscriptChunk(message.text);
-
-      if (!clean) return [];
-
-      return [{
-        tag: 'transcript_delta',
-        transcriptId: message.transcript_id,
-        text: clean,
-        interim: message.transcription_type === 'interim',
-      }];
-    }
-
     case 'output.transcript.stop':
-      return message.transcript_id ? [{ tag: 'transcript_stop', transcriptId: message.transcript_id }] : [];
+      return message.transcript_id ? [{ tag: 'transcript_stop', transcriptId: message.transcript_id }] : EMPTY_EVENTS;
     case 'function_call': {
       if (!message.name) return [];
 

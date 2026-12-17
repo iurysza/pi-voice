@@ -16,12 +16,12 @@ export const MAX_RECENT_STEPS = 8;
 
 export const PI_RUN_TOOL: ToolDeclaration = {
   name: 'pi_run',
-  description: 'Start a Pi coding task in the workspace (read/edit files, run commands, tests, git, searches). Fast tasks return the result immediately; slower tasks return a live progress snapshot after ~10 seconds.',
+  description: 'Run a Pi workspace task (files, commands, tests, git). Returns result if fast, or live progress after ~10s.',
   parameters: {
     type: 'object',
     properties: {
-      summary: { type: 'string', description: '3-6 word label for the TUI card (e.g. \'Fix session timeout test\').' },
-      request: { type: 'string', description: 'Self-contained engineering brief with exact file/symbol names, constraints, and decisions. Never include raw transcript.' },
+      summary: { type: 'string', description: '3-6 word TUI label.' },
+      request: { type: 'string', description: 'Self-contained brief with exact file/symbol names and constraints. No raw transcript.' },
     },
     required: ['summary', 'request'],
   },
@@ -29,11 +29,11 @@ export const PI_RUN_TOOL: ToolDeclaration = {
 
 export const PI_WAIT_TOOL: ToolDeclaration = {
   name: 'pi_wait',
-  description: 'Wait up to 12 seconds for the active Pi task to finish, hit a prompt, or reach a new milestone. Call this while a task is running so you can announce the real result as soon as it finishes.',
+  description: 'Wait up to 12s for the active Pi task to finish or hit a prompt. Call while running to report completion.',
   parameters: {
     type: 'object',
     properties: {
-      task_id: { type: 'string', description: 'The active task_id returned by pi_run.' },
+      task_id: { type: 'string', description: 'Active task_id from pi_run.' },
     },
     required: ['task_id'],
   },
@@ -41,12 +41,12 @@ export const PI_WAIT_TOOL: ToolDeclaration = {
 
 export const PI_STEER_TOOL: ToolDeclaration = {
   name: 'pi_steer',
-  description: 'Redirect the currently running Pi coding task immediately when the user changes approach, adds a constraint, or corrects a detail mid-run.',
+  description: 'Redirect the running Pi task when the user changes approach or adds a constraint.',
   parameters: {
     type: 'object',
     properties: {
-      task_id: { type: 'string', description: 'The active task_id to steer.' },
-      instruction: { type: 'string', description: 'The exact correction or new constraint to inject into Pi.' },
+      task_id: { type: 'string', description: 'Active task_id.' },
+      instruction: { type: 'string', description: 'Exact correction or constraint to inject.' },
     },
     required: ['task_id', 'instruction'],
   },
@@ -54,11 +54,11 @@ export const PI_STEER_TOOL: ToolDeclaration = {
 
 export const PI_CANCEL_TOOL: ToolDeclaration = {
   name: 'pi_cancel',
-  description: 'Immediately stop the currently running Pi coding task when the user says stop, cancel, or never mind.',
+  description: 'Stop the running Pi task immediately when the user says stop or cancel.',
   parameters: {
     type: 'object',
     properties: {
-      task_id: { type: 'string', description: 'The active task_id to cancel.' },
+      task_id: { type: 'string', description: 'Active task_id.' },
     },
     required: ['task_id'],
   },
@@ -197,15 +197,58 @@ function toolReply(callId: string, name: string, result: Json, isError = false):
 }
 
 function runningSnapshot(state: Extract<TaskLedgerState, { readonly tag: 'running' }>, nowMs: number): Json {
+  const recent = recentStepLabels(state.steps);
+  const currentStep = currentStepLabel(state.steps, state.summary);
+  const elapsedS = Math.max(1, Math.round((nowMs - state.startedAtMs) / 1000));
+
+  if (recent.length > 0) {
+    return {
+      status: 'running',
+      completed: false,
+      task_id: state.taskId,
+      version: state.version,
+      current_step: currentStep,
+      recent_steps: recent,
+      elapsed_s: elapsedS,
+    };
+  }
+
   return {
     status: 'running',
     completed: false,
     task_id: state.taskId,
     version: state.version,
-    current_step: currentStepLabel(state.steps, state.summary),
-    recent_steps: recentStepLabels(state.steps),
-    elapsed_s: Math.max(1, Math.round((nowMs - state.startedAtMs) / 1000)),
-    instruction: 'Task is STILL RUNNING, not finished. Give one brief factual progress cue or wait quietly, then call pi_wait.',
+    current_step: currentStep,
+    elapsed_s: elapsedS,
+  };
+}
+
+function completedSnapshot(
+  outcome: 'done' | 'failed',
+  taskId: string,
+  version: number,
+  answer: string,
+  steps: readonly TaskStep[],
+): Json {
+  const recent = recentStepLabels(steps);
+
+  if (recent.length > 0) {
+    return {
+      status: outcome,
+      completed: true,
+      task_id: taskId,
+      version,
+      answer,
+      steps: recent,
+    };
+  }
+
+  return {
+    status: outcome,
+    completed: true,
+    task_id: taskId,
+    version,
+    answer,
   };
 }
 
@@ -231,7 +274,6 @@ export function reduceLedger(
                 task_id: state.taskId,
                 version: state.version,
                 current_step: currentStepLabel(state.steps, state.summary),
-                instruction: 'A task is already running. Ask whether to steer, cancel, or wait for it.',
               })],
             };
           }
@@ -267,13 +309,13 @@ export function reduceLedger(
 
           if (state.tag === 'finished_unreported') {
             if (requestedId && requestedId !== state.taskId) {
-              return { state, effects: [toolReply(event.callId, 'pi_wait', { status: 'not_found', completed: false, latest_task_id: state.taskId, instruction: 'No active task with that ID.' })] };
+              return { state, effects: [toolReply(event.callId, 'pi_wait', { status: 'not_found', completed: false, latest_task_id: state.taskId })] };
             }
 
             return {
               state: { tag: 'idle', nextSeq: state.nextSeq },
               effects: [
-                toolReply(event.callId, 'pi_wait', { status: state.outcome, completed: true, task_id: state.taskId, version: state.version, answer: state.answer, steps: recentStepLabels(state.steps) }),
+                toolReply(event.callId, 'pi_wait', completedSnapshot(state.outcome, state.taskId, state.version, state.answer, state.steps)),
                 { tag: 'update_tools', scope: 'idle' },
               ],
             };
@@ -281,7 +323,7 @@ export function reduceLedger(
 
           if (state.tag === 'running') {
             if (requestedId && requestedId !== state.taskId) {
-              return { state, effects: [toolReply(event.callId, 'pi_wait', { status: 'not_found', completed: false, active_task_id: state.taskId, instruction: `No task with ID ${requestedId}. Active task is ${state.taskId}.` })] };
+              return { state, effects: [toolReply(event.callId, 'pi_wait', { status: 'not_found', completed: false, active_task_id: state.taskId })] };
             }
 
             if (state.blockingPrompt !== null) {
@@ -295,7 +337,7 @@ export function reduceLedger(
             return { state: { ...state, waiter: { tag: 'poll', callId: event.callId, deadlineMs: nowMs + POLL_WAIT_MS } }, effects };
           }
 
-          return { state, effects: [toolReply(event.callId, 'pi_wait', { status: 'not_found', completed: false, instruction: 'No active task with that ID.' })] };
+          return { state, effects: [toolReply(event.callId, 'pi_wait', { status: 'not_found', completed: false })] };
         }
 
         case 'pi_steer': {
@@ -303,7 +345,7 @@ export function reduceLedger(
           const instruction = stringArg(event.args, 'instruction');
 
           if (state.tag !== 'running' || (requestedId && requestedId !== state.taskId)) {
-            return { state, effects: [toolReply(event.callId, 'pi_steer', { status: 'not_found', completed: false, instruction: 'No active task to steer.' })] };
+            return { state, effects: [toolReply(event.callId, 'pi_steer', { status: 'not_found', completed: false })] };
           }
 
           if (!instruction) {
@@ -349,7 +391,7 @@ export function reduceLedger(
             };
           }
 
-          return { state, effects: [toolReply(event.callId, 'pi_cancel', { status: 'not_found', completed: false, instruction: 'No active task to cancel.' })] };
+          return { state, effects: [toolReply(event.callId, 'pi_cancel', { status: 'not_found', completed: false })] };
         }
 
         default:
@@ -403,13 +445,12 @@ export function reduceLedger(
     case 'pi_settled': {
       if (state.tag !== 'running') return { state, effects: [] };
       const answer = boundPiAnswer(event.answer);
-      const steps = recentStepLabels(state.steps);
 
       if (state.waiter.tag !== 'none') {
         return {
           state: { tag: 'idle', nextSeq: state.nextSeq },
           effects: [
-            toolReply(state.waiter.callId, waiterToolName(state.waiter), { status: event.outcome, completed: true, task_id: state.taskId, version: state.version, answer, steps }),
+            toolReply(state.waiter.callId, waiterToolName(state.waiter), completedSnapshot(event.outcome, state.taskId, state.version, answer, state.steps)),
             { tag: 'update_tools', scope: 'idle' },
           ],
         };

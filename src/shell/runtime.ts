@@ -3,9 +3,10 @@ import { Redacted } from 'effect';
 import { initialCaptionState, reduceCaptions, type CaptionState } from '../core/captions.ts';
 import type { WireEvent } from '../core/live-interactions.ts';
 import {
+  CARRYOVER_TURNS,
   boundCarryover,
   buildSystemInstruction,
-  extractCarryoverTurns,
+  extractRecentCarryoverTurns,
   formatSilentCarryover,
 } from '../core/prompt.ts';
 import {
@@ -132,6 +133,18 @@ export class VoiceRuntime {
   private logger: VoiceSessionLogger | undefined;
   private lastLogPath: string | undefined;
   private runEndedLogged = false;
+  private lastUiStamp: {
+    readonly session: SessionState;
+    readonly ledger: TaskLedgerState;
+    readonly captions: CaptionState;
+    readonly levels: AudioLevels;
+    readonly warning: string | undefined;
+    readonly elapsedSec: number;
+    readonly taskElapsedSec: number;
+    readonly connectingFrame: number;
+    readonly muteHint: string | null;
+    readonly animations: boolean;
+  } | undefined;
 
   constructor(private readonly deps: VoiceRuntimeDeps) {
     this.now = deps.now ?? Date.now;
@@ -168,7 +181,7 @@ export class VoiceRuntime {
     };
 
     const branch = options.ctx.sessionManager?.getBranch?.() ?? [];
-    const carryoverMessages = boundCarryover(extractCarryoverTurns(branch));
+    const carryoverMessages = boundCarryover(extractRecentCarryoverTurns(branch, CARRYOVER_TURNS));
     this.activeCarryover = formatSilentCarryover(carryoverMessages);
     const carryoverUserCount = carryoverMessages.reduce((count, message) => count + (message.role === 'user' ? 1 : 0), 0);
     const carryoverTurns = carryoverMessages.length > 0 ? Math.max(1, carryoverUserCount) : 0;
@@ -198,6 +211,7 @@ export class VoiceRuntime {
 
     this.deviceWarning = undefined;
     this.seenDeviceWarnings.clear();
+    this.lastUiStamp = undefined;
 
     this.appState = {
       session: initialSessionState(),
@@ -266,6 +280,7 @@ export class VoiceRuntime {
     this.generation += 1;
     this.deviceWarning = undefined;
     this.seenDeviceWarnings.clear();
+    this.lastUiStamp = undefined;
     this.stopTickLoop();
     this.dispatchSession({ tag: 'stop_requested' });
     this.dispatchLedger({ tag: 'session_stopped' });
@@ -687,11 +702,22 @@ export class VoiceRuntime {
           this.hostUnsubs = [
             host.onFrame(frame => {
               if (gen !== this.generation) return;
+              const session = this.appState.session;
+
+              if (session.tag === 'live' && session.mic === 'muted') {
+                // Duplex 1 requires continuous real-time clock frames; turn-based Live 1 auto-suspends cleanly when muted.
+                if (session.caps.fullDuplex) {
+                  this.ws?.sendAudio(frame);
+                }
+
+                return;
+              }
+
               const peak = peakOf(frame);
 
               if (peak > this.micPeakSinceTick) this.micPeakSinceTick = peak;
 
-              if (peak >= USER_ACTIVITY_PEAK_THRESHOLD && this.appState.session.tag === 'live' && this.appState.session.mic === 'open') {
+              if (peak >= USER_ACTIVITY_PEAK_THRESHOLD && session.tag === 'live' && session.mic === 'open') {
                 this.dispatchSession({ tag: 'user_activity' });
               }
 
@@ -863,25 +889,71 @@ export class VoiceRuntime {
     await Promise.allSettled([
       ws?.close(),
       this.teardownHost(),
+      this.logger?.close(),
     ]);
   }
 
   private emitUi(nowMs = this.now()): void {
+    const { session, ledger, captions, levels } = this.appState;
+    const muteHint = this.deps.muteHint?.() ?? null;
+    const animations = this.deps.animations ?? process.env.PI_VOICE_REDUCED_MOTION !== '1';
+    const warning = this.deviceWarning && nowMs < this.deviceWarning.expiresAtMs ? this.deviceWarning.message : undefined;
+    const elapsedSec = session.tag === 'live' ? Math.max(0, Math.floor((nowMs - session.startedAtMs) / 1000)) : -1;
+
+    const taskElapsedSec = ledger.tag === 'running' && !ledger.blockingPrompt
+      ? Math.max(0, Math.floor((nowMs - ledger.startedAtMs) / 1000))
+      : -1;
+
+    const connectingFrame = session.tag === 'connecting' && animations
+      ? Math.max(0, Math.floor((nowMs - session.startedAtMs) / LEVEL_SAMPLE_MS))
+      : -1;
+
+    const prev = this.lastUiStamp;
+
+    if (
+      prev !== undefined
+      && prev.session === session
+      && prev.ledger === ledger
+      && prev.captions === captions
+      && prev.levels === levels
+      && prev.warning === warning
+      && prev.elapsedSec === elapsedSec
+      && prev.taskElapsedSec === taskElapsedSec
+      && prev.connectingFrame === connectingFrame
+      && prev.muteHint === muteHint
+      && prev.animations === animations
+    ) {
+      return;
+    }
+
+    this.lastUiStamp = {
+      session,
+      ledger,
+      captions,
+      levels,
+      warning,
+      elapsedSec,
+      taskElapsedSec,
+      connectingFrame,
+      muteHint,
+      animations,
+    };
+
     const viewOptions: ViewModelOptions = {
       nowMs,
-      muteHint: this.deps.muteHint?.() ?? null,
-      animations: this.deps.animations ?? process.env.PI_VOICE_REDUCED_MOTION !== '1',
+      muteHint,
+      animations,
     };
 
     const strip = projectVoiceStrip(
-      this.appState.session,
-      this.appState.ledger,
-      this.appState.captions,
-      this.appState.levels,
+      session,
+      ledger,
+      captions,
+      levels,
       this.deviceWarning ? { ...viewOptions, deviceWarning: this.deviceWarning } : viewOptions,
     );
 
-    const status = statusPresentation(this.appState.session, this.appState.ledger);
+    const status = statusPresentation(session, ledger);
 
     this.deps.ui.onUpdate({ state: this.appState, strip, status });
   }

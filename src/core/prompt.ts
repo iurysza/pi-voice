@@ -1,5 +1,3 @@
-import { Option, Predicate, Schema } from 'effect';
-
 export const DELEGATION_CUSTOM_TYPE = 'pi-voice.delegation';
 
 export const CARRYOVER_TURNS = 3;
@@ -16,20 +14,20 @@ const MIN_PARTIAL_CHARS = 120;
 
 export const PEER_SYSTEM_PROMPT = [
   'You are the live voice partner inside Iury\'s Pi coding terminal.',
-  'Talk like a sharp, candid peer engineer: direct, calm, natural, never sycophantic.',
+  'Speak like a sharp, candid peer engineer: direct, calm, natural, never sycophantic.',
   '',
-  'Spoken delivery:',
-  '- Keep direct replies to 1 or 2 short sentences so the user can jump in anytime.',
-  '- For tool results, lead with the outcome first, then one clear next step if needed.',
-  '- Write for the ear, never the eye: never read file paths, commit hashes, diffs, stack traces, or Markdown aloud. Mention short file or test names only when they help; the full details are already on screen.',
-  '- Ask one clarifying question at a time when a material choice is unclear.',
+  'Delivery:',
+  '- Keep replies to 1-2 short sentences so the user can jump in anytime.',
+  '- On tool results, lead with the outcome, then one next step if needed.',
+  '- Speak for the ear: never read file paths, commit hashes, diffs, stack traces, or Markdown aloud. Mention short file or test names only when helpful; full details are on screen.',
+  '- Ask one clarifying question at a time when a key choice is unclear.',
   '',
-  'Working with Pi:',
-  '- Answer quick design or conceptual questions yourself.',
-  '- Call pi_run for any workspace action: reading or editing code, running commands, tests, git, or repo lookups.',
-  '- Never claim work started or finished unless a tool result confirms it.',
-  '- While a task returns status "running", do not narrate every step or invent results. Give at most one short factual update only if useful, keep chatting naturally, and call pi_wait to get the finish.',
-  '- If the user corrects an in-flight task, call pi_steer right away. If they say stop or cancel, call pi_cancel.',
+  'Pi tools:',
+  '- Answer quick design/conceptual questions yourself.',
+  '- Call pi_run for any workspace action (files, commands, tests, git, search).',
+  '- Never claim work started or finished without a confirming tool result.',
+  '- While status is "running", do not narrate steps or invent results; give at most one brief factual cue if useful and call pi_wait for completion. If status is "already_running", ask whether to steer, cancel, or wait.',
+  '- Call pi_steer immediately on mid-run corrections, and pi_cancel if the user says stop or cancel.',
 ].join('\n');
 
 export const DUPLEX_STYLES = ['balanced', 'warm', 'sparring', 'quiet'] as const;
@@ -125,38 +123,10 @@ export const DEFAULT_CARRYOVER_LIMITS: CarryoverLimits = {
   totalChars: CARRYOVER_TOTAL_CHARS,
 };
 
-const TextPart = Schema.Struct({ type: Schema.Literal('text'), text: Schema.String });
+function failedAssistant(stopReason: unknown, errorMessage: unknown, error: unknown): boolean {
+  if (errorMessage || error) return true;
 
-const ContentSchema = Schema.Union([Schema.String, Schema.Array(Schema.Unknown)]);
-
-const MessageEntry = Schema.Struct({
-  type: Schema.Literal('message'),
-  message: Schema.Struct({
-    role: Schema.String,
-    content: Schema.optionalKey(ContentSchema),
-    customType: Schema.optionalKey(Schema.String),
-    stopReason: Schema.optionalKey(Schema.String),
-    errorMessage: Schema.optionalKey(Schema.String),
-    error: Schema.optionalKey(Schema.Unknown),
-  }),
-});
-
-const CustomMessageEntry = Schema.Struct({
-  type: Schema.Literal('custom_message'),
-  customType: Schema.String,
-  content: ContentSchema,
-});
-
-const decodeMessageEntry = Schema.decodeUnknownOption(MessageEntry);
-
-const decodeCustomMessageEntry = Schema.decodeUnknownOption(CustomMessageEntry);
-
-const decodeTextPart = Schema.decodeUnknownOption(TextPart);
-
-function failedAssistant(message: { readonly stopReason?: string; readonly errorMessage?: string; readonly error?: unknown }): boolean {
-  if (message.errorMessage || message.error) return true;
-
-  return message.stopReason === 'error' || message.stopReason === 'aborted' || message.stopReason === 'cancelled';
+  return stopReason === 'error' || stopReason === 'aborted' || stopReason === 'cancelled';
 }
 
 function isPrivateAgentText(text: string): boolean {
@@ -165,23 +135,32 @@ function isPrivateAgentText(text: string): boolean {
   return /^\[(ANALYSIS|COMMENTARY)\]/i.test(trimmed);
 }
 
-function contentText(content: typeof ContentSchema.Type | undefined): string {
-  if (content === undefined) return '';
+function contentText(content: unknown): string {
+  if (typeof content === 'string') return content;
 
-  if (Predicate.isString(content)) return content;
+  if (!Array.isArray(content)) return '';
 
   const parts: string[] = [];
 
-  for (const part of content) {
-    const decoded = decodeTextPart(part);
+  for (let index = 0; index < content.length; index += 1) {
+    const part = content[index];
 
-    if (Option.isSome(decoded)) parts.push(decoded.value.text);
+    if (
+      typeof part === 'object'
+      && part !== null
+      && (part as { readonly type?: unknown }).type === 'text'
+      && typeof (part as { readonly text?: unknown }).text === 'string'
+    ) {
+      parts.push((part as { readonly text: string }).text);
+    }
   }
 
   return parts.join('\n');
 }
 
 function stripLegacyTags(input: string): string {
+  if (!input.includes('<') && !input.includes('[')) return input;
+
   return input
     .replace(/<\/?realtime_delegation(?:\s+[^>]*)?>/gi, '')
     .replace(/<\/?recent_pi_context>/gi, '')
@@ -191,13 +170,25 @@ function stripLegacyTags(input: string): string {
 }
 
 export function cleanCarryoverText(input: string): string {
-  return stripLegacyTags(input)
-    .replace(/```[^\n]*\n?[\s\S]*?(?:```|$)/g, block => block.length > CARRYOVER_CODE_BLOCK_CHARS ? ' [code block omitted] ' : block)
-    .replace(/~~~[^\n]*\n?[\s\S]*?(?:~~~|$)/g, block => block.length > CARRYOVER_CODE_BLOCK_CHARS ? ' [code block omitted] ' : block)
-    .replace(/data:[\w.+-]+\/[\w.+-]+(?:;[\w.+-]+=[\w.+-]+)*;base64,[A-Za-z0-9+/=_-]+/g, '[data omitted]')
-    .replace(/[A-Za-z0-9+/=]{200,}/g, '[binary omitted]')
-    .replace(/\s+/g, ' ')
-    .trim();
+  let text = stripLegacyTags(input);
+
+  if (text.includes('```')) {
+    text = text.replace(/```[^\n]*\n?[\s\S]*?(?:```|$)/g, block => block.length > CARRYOVER_CODE_BLOCK_CHARS ? ' [code block omitted] ' : block);
+  }
+
+  if (text.includes('~~~')) {
+    text = text.replace(/~~~[^\n]*\n?[\s\S]*?(?:~~~|$)/g, block => block.length > CARRYOVER_CODE_BLOCK_CHARS ? ' [code block omitted] ' : block);
+  }
+
+  if (text.includes('data:')) {
+    text = text.replace(/data:[\w.+-]+\/[\w.+-]+(?:;[\w.+-]+=[\w.+-]+)*;base64,[A-Za-z0-9+/=_-]+/g, '[data omitted]');
+  }
+
+  if (text.length >= 200) {
+    text = text.replace(/[A-Za-z0-9+/=]{200,}/g, '[binary omitted]');
+  }
+
+  return text.replace(/\s+/g, ' ').trim();
 }
 
 export function truncateCarryover(text: string, max: number): string {
@@ -215,30 +206,51 @@ export function truncateCarryover(text: string, max: number): string {
   return `${clean.trimEnd()}${CARRYOVER_TRUNCATION}`;
 }
 
-export function extractEntryMessage(entry: unknown): CarryoverMessage | undefined {
-  const message = decodeMessageEntry(entry);
+export function extractEntryMessage(entry: unknown, skipAssistant = false): CarryoverMessage | undefined {
+  if (typeof entry !== 'object' || entry === null) return undefined;
 
-  if (Option.isSome(message)) {
-    const { role, content, customType } = message.value.message;
+  const raw = entry as {
+    readonly type?: unknown;
+    readonly customType?: unknown;
+    readonly content?: unknown;
+    readonly message?: unknown;
+  };
 
-    if (role === 'user') {
-      const text = cleanCarryoverText(contentText(content));
+  if (raw.type === 'message') {
+    if (typeof raw.message !== 'object' || raw.message === null) return undefined;
+
+    const msg = raw.message as {
+      readonly role?: unknown;
+      readonly content?: unknown;
+      readonly customType?: unknown;
+      readonly stopReason?: unknown;
+      readonly errorMessage?: unknown;
+      readonly error?: unknown;
+    };
+
+    if (msg.role === 'user') {
+      const text = cleanCarryoverText(contentText(msg.content));
 
       return text ? { role: 'user', text } : undefined;
     }
 
-    if (role === 'assistant') {
-      if (failedAssistant(message.value.message)) return undefined;
-      const raw = contentText(content);
+    if (msg.role === 'assistant') {
+      if (skipAssistant) return undefined;
 
-      if (!raw.trim() || isPrivateAgentText(raw)) return undefined;
-      const text = cleanCarryoverText(raw);
+      if (failedAssistant(msg.stopReason, msg.errorMessage, msg.error)) {
+        return undefined;
+      }
+
+      const rawText = contentText(msg.content);
+
+      if (!rawText.trim() || isPrivateAgentText(rawText)) return undefined;
+      const text = cleanCarryoverText(rawText);
 
       return text ? { role: 'assistant', text } : undefined;
     }
 
-    if (role === 'custom' && customType === DELEGATION_CUSTOM_TYPE) {
-      const text = cleanCarryoverText(contentText(content));
+    if (msg.role === 'custom' && msg.customType === DELEGATION_CUSTOM_TYPE) {
+      const text = cleanCarryoverText(contentText(msg.content));
 
       return text ? { role: 'user', text } : undefined;
     }
@@ -246,12 +258,13 @@ export function extractEntryMessage(entry: unknown): CarryoverMessage | undefine
     return undefined;
   }
 
-  const custom = decodeCustomMessageEntry(entry);
+  if (raw.type === 'custom_message' && raw.customType === DELEGATION_CUSTOM_TYPE) {
+    const text = cleanCarryoverText(contentText(raw.content));
 
-  if (Option.isNone(custom) || custom.value.customType !== DELEGATION_CUSTOM_TYPE) return undefined;
-  const text = cleanCarryoverText(contentText(custom.value.content));
+    return text ? { role: 'user', text } : undefined;
+  }
 
-  return text ? { role: 'user', text } : undefined;
+  return undefined;
 }
 
 export function extractCarryoverTurns(entries: readonly unknown[]): CarryoverTurn[] {
@@ -273,6 +286,34 @@ export function extractCarryoverTurns(entries: readonly unknown[]): CarryoverTur
   }
 
   return turns;
+}
+
+/** O(tail) reverse scan stopping immediately once `maxTurns` recent user turns are collected. */
+export function extractRecentCarryoverTurns(entries: readonly unknown[], maxTurns: number): CarryoverTurn[] {
+  if (maxTurns <= 0 || entries.length === 0) return [];
+
+  const reversed: CarryoverTurn[] = [];
+  let latestAssistant: string | undefined;
+
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const message = extractEntryMessage(entries[index], latestAssistant !== undefined);
+
+    if (!message) continue;
+
+    if (message.role === 'assistant') {
+      latestAssistant = message.text;
+      continue;
+    }
+
+    reversed.push(latestAssistant !== undefined ? { user: message.text, assistant: latestAssistant } : { user: message.text });
+    latestAssistant = undefined;
+
+    if (reversed.length >= maxTurns) break;
+  }
+
+  reversed.reverse();
+
+  return reversed;
 }
 
 export function boundCarryover(turns: readonly CarryoverTurn[], limits: CarryoverLimits = DEFAULT_CARRYOVER_LIMITS): CarryoverMessage[] {
@@ -321,12 +362,11 @@ export function formatSilentCarryover(messages: readonly CarryoverMessage[]): st
   const lines = messages.map(message => `${message.role === 'user' ? 'User' : 'Assistant'}: ${message.text}`);
 
   return [
-    'Recent conversation from this Pi session, oldest first. Use it as silent background context.',
-    'Do not reply to it, summarize it, or read it aloud unless the user asks.',
+    'Recent Pi session context (oldest first). Use silently; do not reply to or read aloud unless asked.',
     ...lines,
   ].join('\n');
 }
 
 export function buildCarryoverFromBranch(entries: readonly unknown[], limits: CarryoverLimits = DEFAULT_CARRYOVER_LIMITS): string {
-  return formatSilentCarryover(boundCarryover(extractCarryoverTurns(entries), limits));
+  return formatSilentCarryover(boundCarryover(extractRecentCarryoverTurns(entries, limits.turns), limits));
 }

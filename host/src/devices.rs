@@ -317,16 +317,18 @@ where
                     .checked_duration_since(timestamp.callback),
             );
             for (index, chunk) in data.chunks_mut(BLOCK * channels).enumerate() {
+                let len = chunk.len() / channels;
                 let mut frame = Frame {
                     samples: [0.0; BLOCK],
-                    len: chunk.len() / channels,
+                    len,
                     at: start + Duration::from_secs_f64((index * BLOCK) as f64 / rate),
                     generation: 0,
                     seq: 0,
                     discontinuity: false,
                 };
-                for (out, slot) in chunk.chunks_mut(channels).zip(&mut frame.samples) {
-                    let rendered = T::from_sample(playback.next(&buffers).unwrap_or(0.0));
+                playback.fill_mono(&buffers, &mut frame.samples[..len]);
+                for (out, slot) in chunk.chunks_mut(channels).zip(&mut frame.samples[..len]) {
+                    let rendered = T::from_sample(*slot);
                     out.fill(rendered);
                     *slot = f32::from_sample(rendered);
                 }

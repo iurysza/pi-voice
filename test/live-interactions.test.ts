@@ -6,6 +6,7 @@ import {
   decodeBase64,
   decodeServerMessage,
   encodeAudioAppend,
+  encodeAudioAppendJson,
   encodeBase64,
   encodeContextText,
   encodeFunctionResult,
@@ -13,6 +14,7 @@ import {
   encodeInteractionConnect,
   encodeInteractionCreate,
   encodeInteractionUpdateTools,
+  pcm16Peak,
 } from '../src/core/live-interactions.ts';
 import { ALL_VOICE_TOOLS, IDLE_VOICE_TOOLS } from '../src/core/task-ledger.ts';
 
@@ -163,4 +165,28 @@ test('decodeServerMessage parses usage, reconnect, audio, transcripts, tool call
 
   assert.match(classifyCloseMessage(1008, 'API key not valid') ?? '', /GEMINI_API_KEY/);
   assert.equal(classifyCloseMessage(1000, ''), undefined);
+});
+
+test('hot-path audio JSON framing, fast-path decode, and unaligned pcm16Peak match canonical behavior', () => {
+  const pcm = new Uint8Array(CAPTURE_FRAME_BYTES);
+
+  for (let i = 0; i < pcm.length; i += 1) pcm[i] = (i * 53) & 0xff;
+
+  // Direct JSON framing matches JSON.stringify(encodeAudioAppend(pcm)) byte-for-byte.
+  assert.equal(encodeAudioAppendJson(pcm), JSON.stringify(encodeAudioAppend(pcm)));
+
+  // Fast-path canonical audio frame and non-canonical field order decode identically.
+  const b64 = encodeBase64(pcm);
+  const canonical = decodeServerMessage(`{"event_type":"output.audio.append","data":"${b64}"}`);
+  const reordered = decodeServerMessage(`{"data":"${b64}","event_type":"output.audio.append","mime_type":"audio/pcm;rate=24000"}`);
+  assert.deepEqual(canonical, reordered);
+  assert.equal(canonical[0]?.tag, 'audio_chunk');
+
+  // Unaligned Uint8Array subarray (odd byteOffset) matches aligned peak exactly.
+  const padded = new Uint8Array(7);
+  padded.set([0xff, 0x00, 0x80, 0xff, 0x7f, 0x00, 0x00]);
+  const unaligned = padded.subarray(1, 5); // [-32768, 32767]
+  const aligned = new Uint8Array(unaligned);
+  assert.equal(pcm16Peak(unaligned), 32768);
+  assert.equal(pcm16Peak(aligned), 32768);
 });

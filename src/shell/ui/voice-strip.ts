@@ -38,7 +38,48 @@ const YELLOW = 'warning';
 
 const GREY = 'dim';
 
+function isSingleWidthPlain(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+
+    if ((code < 0x20 || code > 0x7e) && code !== 0x00b7) return false;
+  }
+
+  return true;
+}
+
+function plainWidth(value: string): number {
+  return isSingleWidthPlain(value) ? value.length : visibleWidth(value);
+}
+
+function isCleanInline(value: string): boolean {
+  const len = value.length;
+
+  if (len === 0) return true;
+
+  if (value.charCodeAt(0) <= 0x20 || value.charCodeAt(len - 1) <= 0x20) return false;
+
+  let prevSpace = false;
+
+  for (let index = 0; index < len; index += 1) {
+    const code = value.charCodeAt(index);
+
+    if (code <= 0x1f || code === 0x7f) return false;
+
+    if (code === 0x20) {
+      if (prevSpace) return false;
+      prevSpace = true;
+    } else {
+      prevSpace = false;
+    }
+  }
+
+  return true;
+}
+
 function inlineText(value: string): string {
+  if (isCleanInline(value)) return value;
+
   const withoutAnsi = stripTerminalSequences(value).replace(/[\r\n\t]+/g, ' ');
   let clean = '';
 
@@ -54,7 +95,7 @@ function inlineText(value: string): string {
 function clipText(plain: string, maxWidth: number): string {
   if (maxWidth <= 0 || !plain) return '';
 
-  if (visibleWidth(plain) <= maxWidth) return plain;
+  if (plainWidth(plain) <= maxWidth) return plain;
 
   if (maxWidth === 1) return '…';
 
@@ -64,7 +105,7 @@ function clipText(plain: string, maxWidth: number): string {
 function wrapTwoLines(plain: string, maxWidth: number): string[] {
   if (maxWidth <= 0 || !plain) return [];
 
-  if (visibleWidth(plain) <= maxWidth) return [plain];
+  if (plainWidth(plain) <= maxWidth) return [plain];
 
   const headRaw = sliceByColumn(plain, 0, maxWidth, true);
 
@@ -220,7 +261,7 @@ function chooseRow2Layout(
   const fullWidth = waveformWidth(fullLayout);
 
   for (const candidate of candidates) {
-    const metaWidth = visibleWidth(candidate);
+    const metaWidth = plainWidth(candidate);
 
     if (fullWidth + 2 + metaWidth <= targetRight) {
       return { layout: fullLayout, rightMeta: candidate };
@@ -230,7 +271,7 @@ function chooseRow2Layout(
   const minimalMeta = candidates.at(-1) ?? '';
 
   if (minimalMeta) {
-    const metaWidth = visibleWidth(minimalMeta);
+    const metaWidth = plainWidth(minimalMeta);
 
     for (const gap of [2, 1]) {
       const waveBudget = targetRight - metaWidth - gap;
@@ -254,9 +295,15 @@ function renderBrailleCells(
   activeColor: string,
   theme: ThemeLike,
 ): string {
-  return cells
-    .map(cell => theme.fg(cell.active ? activeColor : GREY, cell.glyph))
-    .join('');
+  let out = '';
+
+  for (let index = 0; index < cells.length; index += 1) {
+    const cell = cells[index];
+
+    if (cell) out += theme.fg(cell.active ? activeColor : GREY, cell.glyph);
+  }
+
+  return out;
 }
 
 function renderLeftLabel(kind: WaveformLayout['leftLabel'], theme: ThemeLike): string {
@@ -300,8 +347,8 @@ export function renderVoiceStrip(model: VoiceStripView, width: number, nowMs: nu
   const canMute = !isError && (!connecting || model.micLive || model.micMuted);
 
   const baseWidth = 6 + 1;
-  let statusWidth = baseWidth + visibleWidth(activityPlain);
-  const muteWidth = visibleWidth(mute);
+  let statusWidth = baseWidth + plainWidth(activityPlain);
+  const muteWidth = plainWidth(mute);
   let showActivity = activityPlain.length > 0;
 
   if (canMute && available < statusWidth + muteWidth + 1 && available >= baseWidth + muteWidth + 1) {
@@ -310,7 +357,7 @@ export function renderVoiceStrip(model: VoiceStripView, width: number, nowMs: nu
   }
 
   const controls = canMute && available >= statusWidth + muteWidth + 1 ? mute : '';
-  const controlsWidth = visibleWidth(controls);
+  const controlsWidth = controls ? muteWidth : 0;
   const controlGap = controlsWidth > 0 ? 1 : 0;
 
   let status: string;
@@ -320,7 +367,7 @@ export function renderVoiceStrip(model: VoiceStripView, width: number, nowMs: nu
 
     if (showActivity && isError && activityBudget >= 8) {
       const clipped = ` ${clipText(cleanActivity, activityBudget)}`;
-      statusWidth = baseWidth + visibleWidth(clipped);
+      statusWidth = baseWidth + plainWidth(clipped);
       status = label + markerText + theme.fg(RED, clipped);
     } else if (available >= baseWidth) {
       status = label + markerText;
@@ -343,13 +390,15 @@ export function renderVoiceStrip(model: VoiceStripView, width: number, nowMs: nu
         const clippedPill = clipText(cleanPill, pillBudget);
         const pillText = ` [${clippedPill}]`;
         status += theme.fg(YELLOW, pillText);
-        statusWidth += visibleWidth(pillText);
+        statusWidth += plainWidth(pillText);
       }
     }
   }
 
-  const pad = controlsWidth > 0 ? ' '.repeat(Math.max(0, available - statusWidth - controlsWidth)) : '';
+  const padLen = controlsWidth > 0 ? Math.max(0, available - statusWidth - controlsWidth) : 0;
+  const pad = padLen > 0 ? ' '.repeat(padLen) : '';
   const row1 = controlsWidth > 0 ? ` ${status}${pad}${theme.fg(GREY, controls)}` : ` ${status}`;
+  const row1Width = 1 + statusWidth + padLen + controlsWidth;
 
   const micFlat = !model.animations || model.micMuted || !model.micLive;
   const speakerFlat = !model.animations;
@@ -363,16 +412,21 @@ export function renderVoiceStrip(model: VoiceStripView, width: number, nowMs: nu
   let row2 = `${layout.indent}${renderLeftLabel(layout.leftLabel, theme)}${micWave}`
     + `${renderBridge(overlap, layout.bridgePad, theme)}${speakerWave}${rightLabel}`;
 
-  if (rightMeta) {
-    const leftWidth = visibleWidth(row2);
-    const metaWidth = visibleWidth(rightMeta);
+  let row2Width = waveformWidth(layout);
 
-    if (leftWidth + 1 + metaWidth <= targetRight) {
-      row2 = `${row2}${' '.repeat(targetRight - leftWidth - metaWidth)}${theme.fg(GREY, rightMeta)}`;
+  if (rightMeta) {
+    const metaWidth = plainWidth(rightMeta);
+
+    if (row2Width + 1 + metaWidth <= targetRight) {
+      row2 = `${row2}${' '.repeat(targetRight - row2Width - metaWidth)}${theme.fg(GREY, rightMeta)}`;
+      row2Width = targetRight;
     }
   }
 
-  const lines = [truncateToWidth(row1, width, '…'), truncateToWidth(row2, width, '…')];
+  const lines = [
+    row1Width <= width ? row1 : truncateToWidth(row1, width, '…'),
+    row2Width <= width ? row2 : truncateToWidth(row2, width, '…'),
+  ];
 
   if (model.warning) {
     const cleanWarning = inlineText(model.warning);
@@ -385,17 +439,24 @@ export function renderVoiceStrip(model: VoiceStripView, width: number, nowMs: nu
     }
   }
 
-  const cleanedCaptions = model.captions
-    .slice(0, 2)
-    .map(caption => ({ source: caption.source, text: inlineText(caption.text), interim: caption.interim }))
-    .filter(caption => caption.text.length > 0);
+  const cleanedCaptions: Array<{ readonly source: CaptionSource; readonly text: string; readonly interim: boolean }> = [];
+  const captionLimit = Math.min(model.captions.length, 2);
+
+  for (let index = 0; index < captionLimit; index += 1) {
+    const caption = model.captions[index];
+
+    if (!caption) continue;
+    const text = inlineText(caption.text);
+
+    if (text.length > 0) cleanedCaptions.push({ source: caption.source, text, interim: caption.interim });
+  }
 
   let previousSource: CaptionSource | undefined;
 
   for (const caption of cleanedCaptions) {
     const prefix = caption.source === 'user' ? 'You: ' : 'Voice: ';
     const prefixColor = caption.source === 'user' ? CYAN : GREEN;
-    const prefixWidth = visibleWidth(prefix);
+    const prefixWidth = prefix.length;
     const textBudget = Math.max(0, width - 3 - prefixWidth);
 
     if (textBudget <= 0) continue;
@@ -408,7 +469,8 @@ export function renderVoiceStrip(model: VoiceStripView, width: number, nowMs: nu
       const isContinuation = previousSource === caption.source;
       const renderedPrefix = isContinuation ? ' '.repeat(prefixWidth) : theme.fg(prefixColor, prefix);
       const styledText = caption.interim ? theme.fg(GREY, segment) : segment;
-      lines.push(truncateToWidth(`   ${renderedPrefix}${styledText}`, width, '…'));
+      const line = `   ${renderedPrefix}${styledText}`;
+      lines.push(3 + prefixWidth + plainWidth(segment) <= width ? line : truncateToWidth(line, width, '…'));
       previousSource = caption.source;
     }
   }

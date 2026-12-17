@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync } from 'node:fs';
+import { mkdir, open, type FileHandle } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { Json, ThinkingLevel } from '../core/live-interactions.ts';
@@ -32,7 +33,11 @@ const HEADER_AUTH_PATTERN = /(authorization\s*[:=]\s*["']?(?:Bearer\s+)?)[^\s"',
 
 const DATA_URI_BASE64_PATTERN = /data:[\w.+-]+\/[\w.+-]+(?:;[\w.+-]+=[\w.+-]+)*;base64,[A-Za-z0-9+/=_-]+/gi;
 
+const LONG_BASE64_TEST = /[A-Za-z0-9+/=]{240}/;
+
 const LONG_BASE64_PATTERN = /[A-Za-z0-9+/=]{240,}/g;
+
+const QUICK_SECRET_CHECK = /AIza|[?&]key=|x-goog-api-key|authorization|data:/i;
 
 export interface ResolveLogDirOptions {
   readonly logDir?: string;
@@ -166,6 +171,9 @@ export interface VoiceSessionLogger {
   readonly recordTranscriptDelta: (transcriptId: string, text: string, interim: boolean) => void;
   readonly recordTranscriptStop: (transcriptId: string, nowMs?: number) => void;
   readonly flushTranscripts: (filterSource?: 'user' | 'model', nowMs?: number) => void;
+  readonly flush: () => Promise<void>;
+  readonly flushSync: () => void;
+  readonly close: () => Promise<void>;
 }
 
 interface PendingTranscript {
@@ -245,13 +253,27 @@ export function resolveSessionLogPath(options: ResolveSessionLogPathOptions = {}
 }
 
 export function scrubSensitiveText(text: string): string {
-  return text
-    .replace(GOOGLE_API_KEY_PATTERN, '[redacted-api-key]')
-    .replace(QUERY_KEY_PATTERN, '$1[redacted]')
-    .replace(HEADER_API_KEY_PATTERN, '$1[redacted]')
-    .replace(HEADER_AUTH_PATTERN, '$1[redacted]')
-    .replace(DATA_URI_BASE64_PATTERN, '[base64 omitted]')
-    .replace(LONG_BASE64_PATTERN, '[base64 omitted]');
+  const maybeSecret = QUICK_SECRET_CHECK.test(text);
+  const maybeLongBase64 = text.length >= 240 && LONG_BASE64_TEST.test(text);
+
+  if (!maybeSecret && !maybeLongBase64) return text;
+
+  let clean = text;
+
+  if (maybeSecret) {
+    clean = clean
+      .replace(GOOGLE_API_KEY_PATTERN, '[redacted-api-key]')
+      .replace(QUERY_KEY_PATTERN, '$1[redacted]')
+      .replace(HEADER_API_KEY_PATTERN, '$1[redacted]')
+      .replace(HEADER_AUTH_PATTERN, '$1[redacted]')
+      .replace(DATA_URI_BASE64_PATTERN, '[base64 omitted]');
+  }
+
+  if (maybeLongBase64 || clean.length >= 240) {
+    clean = clean.replace(LONG_BASE64_PATTERN, '[base64 omitted]');
+  }
+
+  return clean;
 }
 
 export function boundLogString(text: string, maxChars = MAX_LOG_STRING_CHARS): string {
@@ -264,7 +286,7 @@ export function boundLogString(text: string, maxChars = MAX_LOG_STRING_CHARS): s
   return `${clean.slice(0, maxChars)} …[truncated ${omitted} chars]`;
 }
 
-function sanitizeLogValue(value: unknown, maxChars = MAX_LOG_STRING_CHARS, depth = 0, seen = new WeakSet<object>()): Json {
+function sanitizeLogValue(value: unknown, maxChars = MAX_LOG_STRING_CHARS, depth = 0, seen?: WeakSet<object>): Json {
   if (value === null || value === undefined) return null;
 
   if (typeof value === 'boolean') return value;
@@ -279,15 +301,17 @@ function sanitizeLogValue(value: unknown, maxChars = MAX_LOG_STRING_CHARS, depth
 
   if (typeof value !== 'object') return boundLogString(String(value), maxChars);
 
-  if (seen.has(value)) return '[circular]';
-  seen.add(value);
+  const visited = seen ?? new WeakSet<object>();
+
+  if (visited.has(value)) return '[circular]';
+  visited.add(value);
 
   if (Array.isArray(value)) {
     const out: Json[] = [];
     const limit = Math.min(value.length, MAX_SANITISED_ARRAY_ITEMS);
 
     for (let index = 0; index < limit; index += 1) {
-      out.push(sanitizeLogValue(value[index], maxChars, depth + 1, seen));
+      out.push(sanitizeLogValue(value[index], maxChars, depth + 1, visited));
     }
 
     if (value.length > limit) {
@@ -312,7 +336,7 @@ function sanitizeLogValue(value: unknown, maxChars = MAX_LOG_STRING_CHARS, depth
       continue;
     }
 
-    out[key] = sanitizeLogValue(entry, maxChars, depth + 1, seen);
+    out[key] = sanitizeLogValue(entry, maxChars, depth + 1, visited);
   }
 
   return out;
@@ -353,29 +377,161 @@ export function createVoiceSessionLogger(options: CreateSessionLoggerOptions = {
 
   const resolved = resolveSessionLogPath(resolveOptions);
   const openTranscripts = new Map<string, PendingTranscript>();
+  const pendingLines: string[] = [];
 
   let currentInteractionId: string | undefined;
   let dirReady = false;
   let warned = false;
+  let disabled = false;
+  let flushTimer: ReturnType<typeof setTimeout> | undefined;
+  let handle: FileHandle | undefined;
+  let flushPromise: Promise<void> | undefined;
 
-  function writeLine(record: Record<string, Json>): void {
+  const FLUSH_INTERVAL_MS = 25;
+  const FLUSH_BATCH_LINES = 32;
+
+  function clearFlushTimer(): void {
+    if (flushTimer !== undefined) {
+      clearTimeout(flushTimer);
+      flushTimer = undefined;
+    }
+  }
+
+  function warnOnce(error: unknown): void {
+    disabled = true;
+    clearFlushTimer();
+    pendingLines.length = 0;
+
+    if (!warned) {
+      warned = true;
+      const detail = error instanceof Error ? error.message : 'write failed';
+      options.onWarning?.(`pi-voice session log disabled: ${detail}`);
+    }
+  }
+
+  async function drainAsync(): Promise<void> {
+    while (pendingLines.length > 0 && !disabled) {
+      const batch = pendingLines.join('');
+      pendingLines.length = 0;
+
+      try {
+        if (!dirReady) {
+          await mkdir(dirname(resolved.logPath), { recursive: true, mode: 0o700 });
+          dirReady = true;
+        }
+
+        if (!handle) {
+          handle = await open(resolved.logPath, 'a', 0o600);
+        }
+
+        await handle.write(batch, null, 'utf8');
+      } catch (error) {
+        warnOnce(error);
+
+        return;
+      }
+    }
+  }
+
+  function startFlush(): Promise<void> {
+    clearFlushTimer();
+
+    if (!flushPromise) {
+      flushPromise = drainAsync().finally(() => {
+        flushPromise = undefined;
+
+        if (pendingLines.length > 0 && !disabled) {
+          scheduleFlush();
+        }
+      });
+    }
+
+    return flushPromise;
+  }
+
+  function scheduleFlush(): void {
+    if (disabled || flushPromise) return;
+
+    if (pendingLines.length >= FLUSH_BATCH_LINES) {
+      void startFlush();
+
+      return;
+    }
+
+    if (flushTimer !== undefined) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = undefined;
+
+      if (pendingLines.length > 0 && !disabled) {
+        void startFlush();
+      }
+    }, FLUSH_INTERVAL_MS);
+    flushTimer.unref?.();
+  }
+
+  function flushSync(): void {
+    clearFlushTimer();
+
+    if (disabled || pendingLines.length === 0 || flushPromise) return;
+    const batch = pendingLines.join('');
+    pendingLines.length = 0;
+
     try {
       if (!dirReady) {
         mkdirSync(dirname(resolved.logPath), { recursive: true, mode: 0o700 });
         dirReady = true;
       }
 
-      appendFileSync(resolved.logPath, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 });
+      appendFileSync(resolved.logPath, batch, { encoding: 'utf8', mode: 0o600 });
     } catch (error) {
-      if (!warned) {
-        warned = true;
-        const detail = error instanceof Error ? error.message : 'write failed';
-        options.onWarning?.(`pi-voice session log disabled: ${detail}`);
+      warnOnce(error);
+    }
+  }
+
+  async function flush(): Promise<void> {
+    clearFlushTimer();
+
+    if (disabled) return;
+
+    if (flushPromise) {
+      await flushPromise;
+    }
+
+    if (pendingLines.length > 0 && !disabled) {
+      await startFlush();
+    }
+  }
+
+  async function close(): Promise<void> {
+    await flush();
+    const current = handle;
+    handle = undefined;
+
+    if (current) {
+      try {
+        await current.close();
+      } catch {
+        // Ignore close errors during teardown.
       }
     }
   }
 
+  function enqueueLine(record: Record<string, Json>, syncFlush: boolean): void {
+    if (disabled) return;
+    pendingLines.push(`${JSON.stringify(record)}\n`);
+
+    if (syncFlush && !flushPromise) {
+      flushSync();
+
+      return;
+    }
+
+    scheduleFlush();
+  }
+
   function log(payload: VoiceLogPayload, nowMs = now()): void {
+    if (disabled) return;
+
     const record: Record<string, Json> = {
       ts: new Date(nowMs).toISOString(),
       piSessionId: resolved.piSessionId,
@@ -406,7 +562,7 @@ export function createVoiceSessionLogger(options: CreateSessionLoggerOptions = {
       record[key] = sanitizeLogValue(value);
     }
 
-    writeLine(record);
+    enqueueLine(record, payload.event === 'session_end');
   }
 
   function flushOne(transcriptId: string, entry: PendingTranscript, nowMs: number): void {
@@ -468,5 +624,8 @@ export function createVoiceSessionLogger(options: CreateSessionLoggerOptions = {
         flushOne(transcriptId, entry, nowMs);
       }
     },
+    flush,
+    flushSync,
+    close,
   };
 }

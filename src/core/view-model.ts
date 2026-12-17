@@ -233,24 +233,9 @@ export function formatTaskPill(ledger: TaskLedgerState, nowMs: number): string |
   if (ledger.tag === 'running') {
     if (ledger.blockingPrompt) return 'needs terminal input';
 
-    let activeStep = ledger.summary;
-
-    for (let index = ledger.steps.length - 1; index >= 0; index -= 1) {
-      const step = ledger.steps[index];
-
-      if (step && step.finishedAtMs === undefined) {
-        activeStep = step.label;
-        break;
-      }
-    }
-
-    if (activeStep === ledger.summary && ledger.steps.length > 0) {
-      activeStep = ledger.steps.at(-1)?.label ?? ledger.summary;
-    }
-
     const elapsed = Math.max(0, Math.floor((nowMs - ledger.startedAtMs) / 1000));
 
-    return `${activeStep} · ${formatDuration(elapsed)}`;
+    return `${ledger.summary} · ${formatDuration(elapsed)}`;
   }
 
   if (ledger.tag === 'finished_unreported') return `result ready · ${ledger.summary}`;

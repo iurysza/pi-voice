@@ -16,6 +16,7 @@ import {
   buildBrailleWaveform,
   emptyAudioLevels,
   formatDeviceWarning,
+  formatTaskPill,
   isDuplexOverlap,
   projectVoiceStrip,
   quantizeWaveformLevel,
@@ -67,7 +68,7 @@ function assertLinesFit(lines: readonly string[], width: number, label: string, 
   }
 }
 
-test('voice strip renders 2-line captions, task step pill, and live cost safely across widths 10..120', () => {
+test('voice strip renders 2-line captions, task request pill, and live cost safely across widths 10..120', () => {
   let session = reduceSession(initialSessionState(), { tag: 'start_requested', mode: 'duplex' }, 1_000).state;
   session = reduceSession(session, { tag: 'host_ready' }, 1_050).state;
   session = reduceSession(session, { tag: 'interaction_created', interactionId: 'ix_1' }, 1_100).state;
@@ -90,7 +91,7 @@ test('voice strip renders 2-line captions, task step pill, and live cost safely 
   const levels = sampleAudioLevels(emptyAudioLevels(), 0.4, 0.3);
   const view = projectVoiceStrip(session, ledger, captions, levels, { nowMs: 103_100, muteHint: 'alt+m', animations: true });
   assert.ok(view);
-  assert.equal(view.taskPill, 'running vitest · 14s');
+  assert.equal(view.taskPill, 'Fix tests · 14s');
   assert.equal(view.costReadout, '1m 42s · $0.15');
   assert.equal(view.captions.length, 2);
 
@@ -101,12 +102,52 @@ test('voice strip renders 2-line captions, task step pill, and live cost safely 
 
   const wide = renderVoiceStrip(view, 96, 103_100, ansiTheme).map(stripTerminalSequences);
   assert.equal(wide.length, 4);
-  assert.match(wide[0] ?? '', /running vitest · 14s/);
+  assert.match(wide[0] ?? '', /Fix tests · 14s/);
+  assert.equal((wide[0] ?? '').includes('running vitest'), false);
   assert.match(wide[1] ?? '', /you .*⇄.* pi/);
   assert.match(wide[1] ?? '', /duplex · 1m 42s · \$0\.15/);
   assert.equal(/[▁▂▃▄▅▆▇█]/.test(wide[1] ?? ''), false);
   assert.match(wide[2] ?? '', /You: Can you run vitest now\?/);
   assert.match(wide[3] ?? '', /Voice: Running vitest now, hang on\./);
+});
+
+test('formatTaskPill shows only the active request summary across tool steps and blocking prompts', () => {
+  const caps = { midSessionText: false } as const;
+  assert.equal(formatTaskPill(initialLedgerState(), 1_000), undefined);
+
+  let ledger = reduceLedger(initialLedgerState(), {
+    tag: 'tool_call',
+    callId: 'c1',
+    name: 'pi_run',
+    args: { summary: 'Refactor auth middleware', request: 'Refactor auth middleware and re-run tests' },
+  }, 10_000, caps).state;
+
+  assert.equal(formatTaskPill(ledger, 10_000), 'Refactor auth middleware · 0s');
+
+  // Multiple individual tool starts/finishes never replace ledger.summary in the voice UI pill.
+  ledger = reduceLedger(ledger, { tag: 'pi_step_started', tool: 'read', label: 'reading foo.ts' }, 12_000, caps).state;
+  ledger = reduceLedger(ledger, { tag: 'pi_step_finished', tool: 'read', failed: false }, 13_000, caps).state;
+  ledger = reduceLedger(ledger, { tag: 'pi_step_started', tool: 'edit', label: 'editing bar.ts' }, 15_000, caps).state;
+  ledger = reduceLedger(ledger, { tag: 'pi_step_finished', tool: 'edit', failed: false }, 18_000, caps).state;
+  ledger = reduceLedger(ledger, { tag: 'pi_step_started', tool: 'bash', label: 'running vitest' }, 20_000, caps).state;
+
+  const pillWhileRunning = formatTaskPill(ledger, 25_000);
+  assert.equal(pillWhileRunning, 'Refactor auth middleware · 15s');
+  assert.equal(pillWhileRunning?.includes('reading foo.ts'), false);
+  assert.equal(pillWhileRunning?.includes('editing bar.ts'), false);
+  assert.equal(pillWhileRunning?.includes('running vitest'), false);
+
+  // Blocking prompt overrides the pill while waiting for terminal input, then restores summary.
+  ledger = reduceLedger(ledger, { tag: 'pi_prompt_started', prompt: 'Allow bash command?' }, 26_000, caps).state;
+  assert.equal(formatTaskPill(ledger, 27_000), 'needs terminal input');
+
+  ledger = reduceLedger(ledger, { tag: 'pi_prompt_ended' }, 28_000, caps).state;
+  assert.equal(formatTaskPill(ledger, 30_000), 'Refactor auth middleware · 20s');
+
+  // Settling after initial_ack deadline produces finished_unreported with summary only.
+  ledger = reduceLedger(ledger, { tag: 'tick' }, 31_000, caps).state;
+  ledger = reduceLedger(ledger, { tag: 'pi_settled', outcome: 'done', answer: 'Middleware refactored.' }, 32_000, caps).state;
+  assert.equal(formatTaskPill(ledger, 33_000), 'result ready · Refactor auth middleware');
 });
 
 test('captions omit repeated speaker labels on consecutive and wrapped lines, keep label after scroll, and never overflow 10..120', () => {

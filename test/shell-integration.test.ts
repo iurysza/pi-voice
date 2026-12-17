@@ -409,3 +409,122 @@ test('separate-clock device_warning shows once in strip, auto-expires after 5s, 
 
   await runtime.stop();
 });
+
+test('voiceExtension never sets a status bar audio glyph across session states while keeping the main voice strip intact', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-no-statusbar-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const settingsPath = path.join(dir, 'settings.json');
+  fs.writeFileSync(settingsPath, JSON.stringify({ mode: 'duplex', voice: 'Aoede' }));
+
+  const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<unknown> }>();
+  const shortcuts = new Map<string, { handler: (ctx: unknown) => unknown }>();
+  const handlers = new Map<string, Array<(...args: unknown[]) => unknown>>();
+  const emittedChannels: string[] = [];
+  const statusCalls: Array<{ key: string; value: string | undefined }> = [];
+  let activeWidget: { render(width: number): string[]; dispose?(): void } | undefined;
+
+  const ui = {
+    theme: { fg: (_r: string, text: string) => text, bold: (text: string) => text },
+    setWidget(_key: string, factory: ((tui: { requestRender(): void }, theme: unknown) => { render(width: number): string[]; dispose?(): void }) | undefined) {
+      activeWidget?.dispose?.();
+      activeWidget = factory ? factory({ requestRender() {} }, ui.theme) : undefined;
+    },
+    setStatus(key: string, value: string | undefined) {
+      statusCalls.push({ key, value });
+    },
+    notify() {},
+    async custom() { return undefined; },
+    async editor() { return undefined; },
+  };
+
+  const api = {
+    events: {
+      emit(channel: string) { emittedChannels.push(channel); },
+      on() { return () => {}; },
+    },
+    registerMessageRenderer(_name: string, _renderer: MessageRenderer) {},
+    registerCommand(name: string, spec: { handler: (args: string, ctx: unknown) => Promise<unknown> }) { commands.set(name, spec); },
+    registerShortcut(key: string, spec: { handler: (ctx: unknown) => unknown }) { shortcuts.set(key, spec); },
+    on(name: string, handler: (...args: unknown[]) => unknown) {
+      const list = handlers.get(name) ?? [];
+      list.push(handler);
+      handlers.set(name, list);
+
+      return () => {
+        const current = handlers.get(name) ?? [];
+        handlers.set(name, current.filter(fn => fn !== handler));
+      };
+    },
+    sendMessage() {},
+  };
+
+  const ctx = {
+    mode: 'tui',
+    ui,
+    isIdle: () => true,
+    hasPendingMessages: () => false,
+    abort: () => {},
+    sessionManager: { getBranch: () => [] },
+  };
+
+  const invoke = (name: string, event: unknown) => Promise.all((handlers.get(name) ?? []).map(fn => fn(event, ctx)));
+
+  const fakeHost = createFakeAudioHost();
+  const fakeWs = createFakeLiveSessionPort();
+  let fakeNow = 20_000;
+
+  voiceExtension(api as unknown as ExtensionAPI, {
+    startAudioHost: async () => fakeHost,
+    createWsClient: () => fakeWs,
+    apiKey: Redacted.make('test-key'),
+    settingsPath,
+    now: () => fakeNow,
+  });
+
+  // Session start clears any stale status slot and never registers a footer-slot icon.
+  await invoke('session_start', {});
+  assert.equal(emittedChannels.some(channel => channel.includes('footer-slot')), false);
+
+  // Connecting -> live/listening -> speaking -> working (with tool steps) -> muted -> unmuted -> stop.
+  await commands.get('voice')!.handler('start duplex', ctx);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(activeWidget);
+  assert.match((activeWidget.render(96)[0] ?? ''), /connecting/);
+
+  fakeWs.emitEvent({ tag: 'created', interactionId: 'ix_clean_1' });
+  assert.match((activeWidget.render(96)[0] ?? ''), /listening/);
+
+  const chunk = new Uint8Array([0x00, 0x20, 0x00, 0x20]);
+  fakeWs.emitEvent({ tag: 'audio_chunk', pcm24k: chunk, peak: 8192 });
+  assert.match((activeWidget.render(96)[0] ?? ''), /speaking/);
+  fakeWs.emitEvent({ tag: 'audio_stop' });
+
+  fakeWs.emitEvent({
+    tag: 'function_call',
+    callId: 'c_work',
+    name: 'pi_run',
+    args: { summary: 'Audit build config', request: 'Inspect tsconfig and run build' },
+  });
+  await invoke('message_start', { message: { role: 'custom', customType: DELEGATION_CUSTOM_TYPE } });
+  await invoke('tool_execution_start', { toolCallId: 'tc_read', toolName: 'read', args: { path: 'tsconfig.json' } });
+  await invoke('tool_execution_end', { toolCallId: 'tc_read', toolName: 'read', result: {}, isError: false });
+  fakeNow += 5_000;
+  await invoke('tool_execution_start', { toolCallId: 'tc_bash', toolName: 'bash', args: { command: 'npm run build' } });
+
+  const workingLines = activeWidget.render(100);
+  assert.match(workingLines[0] ?? '', /\[Audit build config · 5s\]/);
+  assert.equal((workingLines[0] ?? '').includes('reading tsconfig.json'), false);
+  assert.equal((workingLines[0] ?? '').includes('running npm run build'), false);
+
+  shortcuts.get('alt+m')!.handler(ctx);
+  assert.match((activeWidget.render(96)[0] ?? ''), /muted/);
+  shortcuts.get('alt+m')!.handler(ctx);
+
+  await commands.get('voice')!.handler('stop', ctx);
+  assert.equal(activeWidget, undefined);
+
+  await invoke('session_shutdown', {});
+
+  // Every setStatus call must only clear (undefined), never populate a sound/audio indicator.
+  assert.equal(statusCalls.every(call => call.value === undefined), true);
+});

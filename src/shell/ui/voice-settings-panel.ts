@@ -219,7 +219,7 @@ async function editUiAndShortcut(ui: SettingsUi, draft: DraftPreferences): Promi
     const action = await menu<UiShortcutAction>(ui, 'Voice › UI & shortcut', [
       { key: 'm', label: 'Mute shortcut', description: `${draft.muteShortcut} (restart Pi to apply)`, value: 'shortcut' },
       { key: 'w', label: 'Voice strip', description: onOff(draft.showStrip), value: 'showStrip' },
-      { key: 'l', label: 'Footer status', description: onOff(draft.showStatusLine), value: 'showStatusLine' },
+      { key: 'l', label: 'Status line', description: onOff(draft.showStatusLine), value: 'showStatusLine' },
     ], { subtitle: 'Controls overlay visibility and mute keybinding' });
 
     if (action === undefined) return;

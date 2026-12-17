@@ -21,7 +21,6 @@ import {
   type VoiceSettings,
 } from '../src/shell/settings.ts';
 import { renderDelegation, sanitizeInline } from '../src/shell/ui/delegation-renderer.ts';
-import { createFooterSlotRegistration } from '../src/shell/ui/footer-slot.ts';
 import { subscribeVoiceMenu } from '../src/shell/ui/menu-contribution.ts';
 import { showVoiceMenu } from '../src/shell/ui/voice-menu.ts';
 import { showVoiceSettings } from '../src/shell/ui/voice-settings-panel.ts';
@@ -53,7 +52,6 @@ function statusLineWidget(presentation: StatusPresentation) {
 
 export default function voiceExtension(pi: ExtensionAPI, deps: VoiceExtensionDeps = {}) {
   pi.registerMessageRenderer(DELEGATION_CUSTOM_TYPE, renderDelegation);
-  const footerSlot = createFooterSlotRegistration(pi.events, FOOTER_STATUS_KEY, 90, 'aux');
 
   let currentCtx: ExtensionContext | undefined;
   let stopMenu: (() => void) | undefined;
@@ -63,7 +61,6 @@ export default function voiceExtension(pi: ExtensionAPI, deps: VoiceExtensionDep
   let currentStrip: VoiceStripView | undefined;
   let stripMounted = false;
   let requestStripRender: (() => void) | undefined;
-  let lastFooterValue: string | undefined;
 
   function unmountStrip(ctx: ExtensionContext): void {
     if (stripMounted) ctx.ui.setWidget(FOOTER_STATUS_KEY, undefined);
@@ -72,13 +69,6 @@ export default function voiceExtension(pi: ExtensionAPI, deps: VoiceExtensionDep
   }
 
   function renderStatus(ctx: ExtensionContext, strip: VoiceStripView | undefined, status: StatusPresentation | undefined): void {
-    const footerValue = status ? ctx.ui.theme.fg(status.role, status.glyph) : undefined;
-
-    if (footerValue !== lastFooterValue) {
-      lastFooterValue = footerValue;
-      ctx.ui.setStatus(FOOTER_STATUS_KEY, footerValue);
-    }
-
     currentStrip = showStrip ? strip : undefined;
 
     if (currentStrip) {
@@ -365,10 +355,9 @@ export default function voiceExtension(pi: ExtensionAPI, deps: VoiceExtensionDep
 
   pi.on('session_start', async (_event, ctx) => {
     currentCtx = ctx;
-    lastFooterValue = undefined;
+    ctx.ui.setStatus(FOOTER_STATUS_KEY, undefined);
     stopMenu?.();
     stopMenu = subscribeVoiceMenu(pi.events);
-    footerSlot.register();
     await runtime.stop();
   });
 
@@ -377,8 +366,7 @@ export default function voiceExtension(pi: ExtensionAPI, deps: VoiceExtensionDep
     stopMenu = undefined;
     await runtime.stop();
     piBridge.dispose();
-    footerSlot.dispose();
-    lastFooterValue = undefined;
+    currentCtx?.ui.setStatus(FOOTER_STATUS_KEY, undefined);
     currentCtx = undefined;
   });
 }

@@ -528,3 +528,282 @@ test('voiceExtension never sets a status bar audio glyph across session states w
   // Every setStatus call must only clear (undefined), never populate a sound/audio indicator.
   assert.equal(statusCalls.every(call => call.value === undefined), true);
 });
+
+test('voiceExtension writes session-correlated JSONL debug logs, links bidirectionally via pi.appendEntry, omits secrets/audio, and surfaces /voice log + /voice status', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-ext-log-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const settingsPath = path.join(dir, 'settings.json');
+  const logDir = path.join(dir, 'voice-logs');
+  fs.writeFileSync(settingsPath, JSON.stringify({ mode: 'duplex', voice: 'Aoede' }));
+
+  const commands = new Map<string, {
+    handler: (args: string, ctx: unknown) => Promise<unknown>;
+    getArgumentCompletions?: (prefix: string) => Array<{ value: string; label: string }> | null;
+  }>();
+
+  const shortcuts = new Map<string, { handler: (ctx: unknown) => unknown }>();
+  const handlers = new Map<string, Array<(...args: unknown[]) => unknown>>();
+  const appendedEntries: Array<{ customType: string; data: unknown }> = [];
+  const notices: Array<{ message: string; level: string }> = [];
+
+  const ui = {
+    theme: { fg: (_r: string, text: string) => text, bold: (text: string) => text },
+    setWidget() {},
+    setStatus() {},
+    notify(message: string, level = 'info') { notices.push({ message, level }); },
+    async custom() { return undefined; },
+    async editor() { return undefined; },
+  };
+
+  let throwAppendEntry = false;
+
+  const api = {
+    events: { emit() {}, on() { return () => {}; } },
+    registerMessageRenderer(_name: string, _renderer: MessageRenderer) {},
+    registerCommand(name: string, spec: {
+      handler: (args: string, ctx: unknown) => Promise<unknown>;
+      getArgumentCompletions?: (prefix: string) => Array<{ value: string; label: string }> | null;
+    }) { commands.set(name, spec); },
+    registerShortcut(key: string, spec: { handler: (ctx: unknown) => unknown }) { shortcuts.set(key, spec); },
+    on(name: string, handler: (...args: unknown[]) => unknown) {
+      const list = handlers.get(name) ?? [];
+      list.push(handler);
+      handlers.set(name, list);
+
+      return () => {
+        const current = handlers.get(name) ?? [];
+        handlers.set(name, current.filter(fn => fn !== handler));
+      };
+    },
+    sendMessage() {},
+    appendEntry(customType: string, data?: unknown) {
+      if (throwAppendEntry) throw new Error('session entry failed');
+      appendedEntries.push({ customType, data });
+    },
+  };
+
+  const piSessionId = 'pi-sess-9876';
+  const piSessionFile = path.join(dir, 'pi-sessions', `${piSessionId}.jsonl`);
+  const workspaceCwd = '/Users/test/project';
+
+  const ctx = {
+    mode: 'tui',
+    cwd: workspaceCwd,
+    ui,
+    isIdle: () => true,
+    hasPendingMessages: () => false,
+    abort: () => {},
+    sessionManager: {
+      getSessionId: () => piSessionId,
+      getSessionFile: () => piSessionFile,
+      getCwd: () => workspaceCwd,
+      getBranch: () => [
+        { type: 'message', message: { role: 'user', content: 'Review the session logger' } },
+        { type: 'message', message: { role: 'assistant', content: 'Looks clean so far.' } },
+      ],
+    },
+  };
+
+  const invoke = (name: string, event: unknown) => Promise.all((handlers.get(name) ?? []).map(fn => fn(event, ctx)));
+
+  const hosts: Array<ReturnType<typeof createFakeAudioHost>> = [];
+  const wsClients: Array<ReturnType<typeof createFakeLiveSessionPort>> = [];
+  let fakeNow = Date.UTC(2026, 11, 17, 11, 0, 0);
+  const secretApiKey = 'AIzaSySecretVoiceKey999888777666555';
+
+  voiceExtension(api as unknown as ExtensionAPI, {
+    startAudioHost: async () => {
+      const host = createFakeAudioHost();
+      hosts.push(host);
+
+      return host;
+    },
+    createWsClient: () => {
+      const ws = createFakeLiveSessionPort();
+      wsClients.push(ws);
+
+      return ws;
+    },
+    apiKey: Redacted.make(secretApiKey),
+    settingsPath,
+    logDir,
+    now: () => fakeNow,
+  });
+
+  const expectedLogPath = path.join(logDir, `${piSessionId}.jsonl`);
+
+  // Tab completion includes `log`, and `/voice log` + idle `/voice status` surface the correlated path before voice starts.
+  const completions = commands.get('voice')!.getArgumentCompletions?.('l') ?? [];
+  assert.equal(completions.some(item => item.value === 'log'), true);
+
+  await commands.get('voice')!.handler('log', ctx);
+  assert.equal(notices.at(-1)?.message, `Voice log: ${expectedLogPath}`);
+
+  await commands.get('voice')!.handler('status', ctx);
+  assert.equal(notices.at(-1)?.message.includes(`log: ${expectedLogPath}`), true);
+
+  // Run 1 (duplex): full lifecycle including transcripts, Pi delegation, reconnect, device warning, mic toggle, usage, and stop.
+  await commands.get('voice')!.handler('start duplex', ctx);
+  await new Promise(resolve => setImmediate(resolve));
+
+  const host1 = hosts[0]!;
+  const ws1 = wsClients[0]!;
+
+  // Bidirectional link written to Pi session via appendEntry.
+  assert.equal(appendedEntries.length, 1);
+  assert.equal(appendedEntries[0]?.customType, 'pi-voice.session');
+  assert.deepEqual(appendedEntries[0]?.data, {
+    logPath: expectedLogPath,
+    mode: 'duplex',
+    model: 'gemini-live-duplex-1',
+    voice: 'Aoede',
+    startedAt: new Date(fakeNow).toISOString(),
+  });
+
+  fakeNow += 500;
+  ws1.emitEvent({ tag: 'created', interactionId: 'ix_log_1' });
+
+  // Raw PCM frames (capture & playback) must never appear in the log.
+  const rawAudioFrame = new Uint8Array(1280).fill(0x5a);
+  host1.emitFrame(rawAudioFrame);
+  ws1.emitEvent({ tag: 'audio_chunk', pcm24k: rawAudioFrame, peak: 12000 });
+  ws1.emitEvent({ tag: 'audio_stop' });
+
+  // Device warning + mic toggles.
+  host1.emitDeviceWarning({ reason: 'separate_clock_domains', input: 'Mac Mic', output: 'AirPods' });
+  shortcuts.get('alt+m')!.handler(ctx);
+  shortcuts.get('alt+m')!.handler(ctx);
+
+  // Finalized user + model transcripts (multiple deltas collapse into one line per utterance).
+  ws1.emitEvent({ tag: 'transcript_start', transcriptId: 'tu1', source: 'user' });
+  ws1.emitEvent({ tag: 'transcript_delta', transcriptId: 'tu1', text: 'run', interim: true });
+  ws1.emitEvent({ tag: 'transcript_delta', transcriptId: 'tu1', text: 'Run ', interim: false });
+  ws1.emitEvent({ tag: 'transcript_delta', transcriptId: 'tu1', text: 'the unit tests', interim: false });
+  ws1.emitEvent({ tag: 'transcript_stop', transcriptId: 'tu1' });
+
+  ws1.emitEvent({ tag: 'transcript_start', transcriptId: 'tm1', source: 'model' });
+  ws1.emitEvent({ tag: 'transcript_delta', transcriptId: 'tm1', text: 'Running them now.', interim: false });
+  ws1.emitEvent({ tag: 'transcript_stop', transcriptId: 'tm1' });
+
+  // Pi delegation: tool_call -> pi_step start/end -> pi_prompt -> pi_settled -> tool_result.
+  ws1.emitEvent({
+    tag: 'function_call',
+    callId: 'call_run_1',
+    name: 'pi_run',
+    args: { summary: 'Run unit tests', request: 'Execute npm test' },
+  });
+  await invoke('message_start', { message: { role: 'custom', customType: DELEGATION_CUSTOM_TYPE } });
+  await invoke('tool_execution_start', { toolCallId: 'tc_1', toolName: 'bash', args: { command: 'npm test' } });
+  await invoke('tool_execution_end', { toolCallId: 'tc_1', toolName: 'bash', result: {}, isError: false });
+  await invoke('ui_prompt_start', { title: 'Allow bash command?' });
+  await invoke('ui_prompt_end', {});
+  await invoke('agent_end', {
+    messages: [{ role: 'assistant', content: [{ type: 'text', text: 'All 42 tests passed.' }] }],
+  });
+  await invoke('agent_settled', { aborted: false });
+
+  // Reconnect flow: draining -> reconnecting -> connected + interaction_ready(reconnected=true).
+  ws1.emitEvent({ tag: 'requires_reconnection', reason: 'server_drain' });
+  ws1.emitClose({ code: 1000 });
+  ws1.emitEvent({ tag: 'connected', interactionId: 'ix_log_1' });
+
+  // Usage + live `/voice status` surfacing log path.
+  fakeNow += 60_000;
+  ws1.emitEvent({ tag: 'usage', audioSeconds: 60, thinkingInputTokens: 100, thinkingOutputTokens: 200 });
+  await commands.get('voice')!.handler('status', ctx);
+  assert.equal(notices.at(-1)?.message.includes(`log: ${expectedLogPath}`), true);
+
+  await commands.get('voice')!.handler('stop', ctx);
+
+  // Run 2 (live mode, appendEntry throwing): appends to same file, logs context_text and error cleanly.
+  throwAppendEntry = true;
+  fakeNow += 2_000;
+  await commands.get('voice')!.handler('start live', ctx);
+  await new Promise(resolve => setImmediate(resolve));
+
+  const ws2 = wsClients[1]!;
+  ws2.emitEvent({ tag: 'created', interactionId: 'ix_log_2' });
+
+  // Trigger a pi_run whose initial ack expires so live mode sends proactive context_text on settle.
+  ws2.emitEvent({
+    tag: 'function_call',
+    callId: 'call_live_1',
+    name: 'pi_run',
+    args: { summary: 'Long check', request: 'Check logs' },
+  });
+  await invoke('message_start', { message: { role: 'custom', customType: DELEGATION_CUSTOM_TYPE } });
+  fakeNow += 11_000;
+  // Wait for initial ack deadline via runtime tick on next event or force error after settle.
+  ws2.emitEvent({ tag: 'function_call', callId: 'call_wait_1', name: 'pi_wait', args: { task_id: 't1' } });
+  await invoke('ui_prompt_start', { title: 'Confirm edit' });
+  await invoke('ui_prompt_end', {});
+  await invoke('agent_end', {
+    messages: [{ role: 'assistant', content: [{ type: 'text', text: 'Logs checked and verified.' }] }],
+  });
+  await invoke('agent_settled', { aborted: false });
+
+  // Wire error closes run 2 and logs error + session_end with error.
+  ws2.emitEvent({ tag: 'error', message: `Upstream failed with ${secretApiKey}`, fatal: true });
+  await new Promise(resolve => setImmediate(resolve));
+
+  // Verify raw file hygiene: ZERO secrets and ZERO raw audio bytes/base64.
+  const rawLog = fs.readFileSync(expectedLogPath, 'utf8');
+  assert.equal(rawLog.includes(secretApiKey), false);
+  assert.equal(rawLog.includes('x-goog-api-key'), false);
+  assert.equal(rawLog.includes(Buffer.from(rawAudioFrame).toString('base64').slice(0, 40)), false);
+
+  const records = rawLog.trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>);
+  const events = records.map(r => r.event);
+
+  assert.equal(records.every(r => typeof r.ts === 'string' && r.piSessionId === piSessionId), true);
+  assert.equal(events.filter(e => e === 'session_start').length, 2);
+  assert.equal(events.filter(e => e === 'session_end').length, 2);
+  assert.equal(events.includes('interaction_ready'), true);
+  assert.equal(events.includes('transcript'), true);
+  assert.equal(events.includes('tool_call'), true);
+  assert.equal(events.includes('tool_result'), true);
+  assert.equal(events.includes('pi_step'), true);
+  assert.equal(events.includes('pi_prompt'), true);
+  assert.equal(events.includes('pi_settled'), true);
+  assert.equal(events.includes('context_text'), true);
+  assert.equal(events.includes('reconnect'), true);
+  assert.equal(events.includes('device_warning'), true);
+  assert.equal(events.includes('mic_toggle'), true);
+  assert.equal(events.includes('error'), true);
+
+  // Verify session_start metadata.
+  const firstStart = records.find(r => r.event === 'session_start')!;
+  assert.equal(firstStart.piSessionFile, piSessionFile);
+  assert.equal(firstStart.cwd, workspaceCwd);
+  assert.equal(firstStart.mode, 'duplex');
+  assert.equal(firstStart.carryoverTurns, 1);
+  assert.equal(Number(firstStart.carryoverChars) > 0, true);
+
+  // Verify transcripts contain finalized utterances only (2 lines, no delta spam).
+  const transcripts = records.filter(r => r.event === 'transcript');
+  assert.equal(transcripts.length, 2);
+  assert.equal(transcripts[0]?.source, 'user');
+  assert.equal(transcripts[0]?.text, 'Run the unit tests');
+  assert.equal(transcripts[1]?.source, 'model');
+  assert.equal(transcripts[1]?.text, 'Running them now.');
+
+  // Verify reconnect phases and reconnected=true interaction_ready.
+  const reconnects = records.filter(r => r.event === 'reconnect').map(r => r.phase);
+  assert.deepEqual(reconnects, ['draining', 'reconnecting', 'connected']);
+  assert.equal(
+    records.some(r => r.event === 'interaction_ready' && r.reconnected === true && r.interactionId === 'ix_log_1'),
+    true,
+  );
+
+  // Verify session_end carries usage and estimatedUsd.
+  const firstEnd = records.find(r => r.event === 'session_end')!;
+  assert.equal(firstEnd.reason, 'user');
+  assert.equal(Number(firstEnd.durationSeconds) >= 60, true);
+  assert.equal(Number(firstEnd.estimatedUsd) > 0, true);
+  assert.equal((firstEnd.usage as Record<string, unknown>).thinkingInputTokens, 100);
+
+  // Verify second session_end carries error reason & redacted message.
+  const secondEnd = records.filter(r => r.event === 'session_end')[1]!;
+  assert.equal(secondEnd.reason, 'error');
+  assert.match(String(secondEnd.error), /\[redacted-api-key\]/);
+});

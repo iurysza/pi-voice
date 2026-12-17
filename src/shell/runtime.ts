@@ -2,9 +2,17 @@ import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Redacted } from 'effect';
 import { initialCaptionState, reduceCaptions, type CaptionState } from '../core/captions.ts';
 import type { WireEvent } from '../core/live-interactions.ts';
-import { buildCarryoverFromBranch, buildSystemInstruction } from '../core/prompt.ts';
+import {
+  boundCarryover,
+  buildSystemInstruction,
+  extractCarryoverTurns,
+  formatSilentCarryover,
+} from '../core/prompt.ts';
 import {
   DEFAULT_SESSION_CONFIG,
+  capabilitiesForMode,
+  emptyUsage,
+  estimateSessionUsd,
   initialSessionState,
   reduceSession,
   type ModeCapabilities,
@@ -41,6 +49,13 @@ import {
 } from '../core/view-model.ts';
 import { startAudioHost, type AudioHostPort } from './audio-client.ts';
 import type { PiBridge } from './pi-bridge.ts';
+import {
+  MAX_ANSWER_PREVIEW_CHARS,
+  boundLogString,
+  createVoiceSessionLogger,
+  type VoiceLogPayload,
+  type VoiceSessionLogger,
+} from './session-log.ts';
 import { resolveWsUrl, type VoiceSettings } from './settings.ts';
 import { createLiveWsClient, type CreateSocket, type LiveSessionPort } from './ws-client.ts';
 
@@ -60,6 +75,14 @@ export interface RuntimeUiSink {
   readonly onNotify: (message: string, level: 'info' | 'warning' | 'error') => void;
 }
 
+export interface SessionLogStartInfo {
+  readonly logPath: string;
+  readonly mode: VoiceMode;
+  readonly model: string;
+  readonly voice: string;
+  readonly startedAt: string;
+}
+
 export interface VoiceRuntimeDeps {
   readonly piBridge: PiBridge;
   readonly ui: RuntimeUiSink;
@@ -70,6 +93,8 @@ export interface VoiceRuntimeDeps {
   readonly animations?: boolean;
   readonly muteHint?: () => string | null;
   readonly dynamicToolScoping?: boolean;
+  readonly logDir?: string;
+  readonly onSessionLogStart?: (info: SessionLogStartInfo) => void;
 }
 
 export interface StartSessionOptions {
@@ -104,6 +129,9 @@ export class VoiceRuntime {
   private readonly seenDeviceWarnings = new Set<string>();
   private generation = 0;
   private readonly now: () => number;
+  private logger: VoiceSessionLogger | undefined;
+  private lastLogPath: string | undefined;
+  private runEndedLogged = false;
 
   constructor(private readonly deps: VoiceRuntimeDeps) {
     this.now = deps.now ?? Date.now;
@@ -111,6 +139,14 @@ export class VoiceRuntime {
 
   get state(): AppState {
     return this.appState;
+  }
+
+  get logPath(): string | undefined {
+    return this.logger?.logPath ?? this.lastLogPath;
+  }
+
+  clearLastLogPath(): void {
+    if (!this.isActive()) this.lastLogPath = undefined;
   }
 
   isActive(): boolean {
@@ -132,7 +168,10 @@ export class VoiceRuntime {
     };
 
     const branch = options.ctx.sessionManager?.getBranch?.() ?? [];
-    this.activeCarryover = buildCarryoverFromBranch(branch);
+    const carryoverMessages = boundCarryover(extractCarryoverTurns(branch));
+    this.activeCarryover = formatSilentCarryover(carryoverMessages);
+    const carryoverUserCount = carryoverMessages.reduce((count, message) => count + (message.role === 'user' ? 1 : 0), 0);
+    const carryoverTurns = carryoverMessages.length > 0 ? Math.max(1, carryoverUserCount) : 0;
 
     const wsUrl = resolveWsUrl(options.settings);
 
@@ -171,6 +210,47 @@ export class VoiceRuntime {
 
     const mode = options.modeOverride ?? options.settings.mode;
     const modelOverride = options.modeOverride ? undefined : (options.settings.model || undefined);
+    const caps = capabilitiesForMode(mode, modelOverride);
+
+    const startedAtMs = this.now();
+
+    const loggerOptions: {
+      piSessionId?: string | undefined;
+      logDir?: string;
+      now: () => number;
+    } = {
+      piSessionId: options.ctx.sessionManager?.getSessionId?.(),
+      now: this.now,
+    };
+
+    if (this.deps.logDir) loggerOptions.logDir = this.deps.logDir;
+
+    this.logger = createVoiceSessionLogger(loggerOptions);
+    this.lastLogPath = this.logger.logPath;
+    this.runEndedLogged = false;
+
+    this.logger.log({
+      event: 'session_start',
+      piSessionFile: options.ctx.sessionManager?.getSessionFile?.() ?? null,
+      cwd: options.ctx.cwd ?? options.ctx.sessionManager?.getCwd?.() ?? process.cwd(),
+      mode: caps.mode,
+      model: caps.model,
+      voice: options.settings.voice,
+      thinkingLevel: options.settings.thinkingLevel,
+      duplexStyle: options.settings.duplexStyle,
+      googleSearch: options.settings.googleSearch,
+      duplexIdleTimeoutMin: options.settings.duplexIdleTimeoutMin,
+      carryoverChars: this.activeCarryover.length,
+      carryoverTurns,
+    }, startedAtMs);
+
+    this.deps.onSessionLogStart?.({
+      logPath: this.logger.logPath,
+      mode: caps.mode,
+      model: caps.model,
+      voice: options.settings.voice,
+      startedAt: new Date(startedAtMs).toISOString(),
+    });
 
     const startEvent: { tag: 'start_requested'; mode: VoiceMode; modelOverride?: string } = {
       tag: 'start_requested',
@@ -179,7 +259,7 @@ export class VoiceRuntime {
 
     if (modelOverride) startEvent.modelOverride = modelOverride;
 
-    this.dispatchSession(startEvent);
+    this.dispatchSession(startEvent, startedAtMs);
   }
 
   async stop(): Promise<void> {
@@ -201,16 +281,53 @@ export class VoiceRuntime {
   }
 
   handlePiStepStarted(tool: string, label: string): void {
+    const ledger = this.appState.ledger;
+
+    if (ledger.tag === 'running') {
+      this.logger?.log({
+        event: 'pi_step',
+        taskId: ledger.taskId,
+        version: ledger.version,
+        phase: 'start',
+        tool,
+        label,
+      });
+    }
+
     this.dispatchSession({ tag: 'pi_activity' });
     this.dispatchLedger({ tag: 'pi_step_started', tool, label });
   }
 
   handlePiStepFinished(tool: string, failed: boolean): void {
+    const ledger = this.appState.ledger;
+
+    if (ledger.tag === 'running') {
+      this.logger?.log({
+        event: 'pi_step',
+        taskId: ledger.taskId,
+        version: ledger.version,
+        phase: 'end',
+        tool,
+        failed,
+      });
+    }
+
     this.dispatchSession({ tag: 'pi_activity' });
     this.dispatchLedger({ tag: 'pi_step_finished', tool, failed });
   }
 
   handlePiPromptStarted(prompt: string): void {
+    const ledger = this.appState.ledger;
+
+    if (ledger.tag === 'running') {
+      this.logger?.log({
+        event: 'pi_prompt',
+        taskId: ledger.taskId,
+        version: ledger.version,
+        prompt,
+      });
+    }
+
     this.dispatchSession({ tag: 'pi_activity' });
     this.dispatchLedger({ tag: 'pi_prompt_started', prompt });
   }
@@ -221,6 +338,19 @@ export class VoiceRuntime {
   }
 
   handlePiSettled(outcome: 'done' | 'failed', answer: string): void {
+    const ledger = this.appState.ledger;
+
+    if (ledger.tag === 'running') {
+      this.logger?.log({
+        event: 'pi_settled',
+        taskId: ledger.taskId,
+        version: ledger.version,
+        outcome,
+        answerChars: answer.length,
+        answerPreview: boundLogString(answer, MAX_ANSWER_PREVIEW_CHARS),
+      });
+    }
+
     this.dispatchSession({ tag: 'pi_activity' });
     this.dispatchLedger({ tag: 'pi_settled', outcome, answer });
   }
@@ -264,11 +394,48 @@ export class VoiceRuntime {
 
     switch (event.tag) {
       case 'created':
-        this.dispatchSession({ tag: 'interaction_created', interactionId: event.interactionId }, nowMs);
+      case 'connected': {
+        const prevSession = this.appState.session;
+        const wasConnecting = prevSession.tag === 'connecting' && prevSession.wsReady === null;
+        const wasReconnecting = prevSession.tag === 'live' && prevSession.leg.tag === 'reconnecting';
+        const reconnectAttempt = wasReconnecting ? prevSession.leg.attempt : undefined;
+        const fallbackId = prevSession.tag === 'live' ? prevSession.interactionId : '';
+
+        this.dispatchSession(
+          event.tag === 'created'
+            ? { tag: 'interaction_created', interactionId: event.interactionId }
+            : { tag: 'interaction_connected', interactionId: event.interactionId },
+          nowMs,
+        );
+
+        const resolvedInteractionId = event.interactionId || fallbackId;
+
+        if (wasConnecting && resolvedInteractionId) {
+          this.logger?.log({
+            event: 'interaction_ready',
+            interactionId: resolvedInteractionId,
+            reconnected: false,
+          }, nowMs);
+        } else if (wasReconnecting) {
+          const reconnectPayload: {
+            event: 'reconnect';
+            phase: 'connected';
+            attempt?: number;
+          } = { event: 'reconnect', phase: 'connected' };
+
+          if (reconnectAttempt !== undefined) reconnectPayload.attempt = reconnectAttempt;
+
+          this.logger?.log(reconnectPayload, nowMs);
+          this.logger?.log({
+            event: 'interaction_ready',
+            interactionId: resolvedInteractionId,
+            reconnected: true,
+          }, nowMs);
+        }
+
         break;
-      case 'connected':
-        this.dispatchSession({ tag: 'interaction_connected', interactionId: event.interactionId }, nowMs);
-        break;
+      }
+
       case 'audio_start':
         break;
       case 'audio_chunk': {
@@ -283,10 +450,12 @@ export class VoiceRuntime {
         this.dispatchSession({ tag: 'audio_out_stop' }, nowMs);
         break;
       case 'interrupted':
+        this.logger?.flushTranscripts('model', nowMs);
         this.appState = { ...this.appState, captions: reduceCaptions(this.appState.captions, { tag: 'interrupted' }, nowMs) };
         this.dispatchSession({ tag: 'server_interrupted' }, nowMs);
         break;
       case 'transcript_start':
+        this.logger?.recordTranscriptStart(event.transcriptId, event.source, nowMs);
         this.appState = {
           ...this.appState,
           captions: reduceCaptions(this.appState.captions, {
@@ -300,6 +469,7 @@ export class VoiceRuntime {
         this.emitUi(nowMs);
         break;
       case 'transcript_delta':
+        this.logger?.recordTranscriptDelta(event.transcriptId, event.text, event.interim);
         this.appState = {
           ...this.appState,
           captions: reduceCaptions(this.appState.captions, {
@@ -312,6 +482,7 @@ export class VoiceRuntime {
         this.emitUi(nowMs);
         break;
       case 'transcript_stop':
+        this.logger?.recordTranscriptStop(event.transcriptId, nowMs);
         this.appState = {
           ...this.appState,
           captions: reduceCaptions(this.appState.captions, {
@@ -322,6 +493,12 @@ export class VoiceRuntime {
         this.emitUi(nowMs);
         break;
       case 'function_call':
+        this.logger?.log({
+          event: 'tool_call',
+          callId: event.callId,
+          name: event.name,
+          args: event.args,
+        }, nowMs);
         this.dispatchSession({ tag: 'pi_activity' }, nowMs);
         this.dispatchLedger({
           tag: 'tool_call',
@@ -355,21 +532,66 @@ export class VoiceRuntime {
         this.dispatchSession({ tag: 'requires_reconnection', reason: event.reason }, nowMs);
         break;
       case 'error':
+        this.logger?.log({ event: 'error', code: 'wire_error', message: event.message }, nowMs);
         this.dispatchSession({ tag: 'fatal_error', message: event.message }, nowMs);
         break;
     }
   }
 
   private dispatchSession(event: SessionEvent, nowMs = this.now()): void {
-    const transition = reduceSession(this.appState.session, event, nowMs, this.sessionConfig);
-    const changed = transition.state !== this.appState.session;
-    this.appState = { ...this.appState, session: transition.state };
+    const prevSession = this.appState.session;
+    const transition = reduceSession(prevSession, event, nowMs, this.sessionConfig);
+    const nextSession = transition.state;
+    const changed = nextSession !== prevSession;
+    this.appState = { ...this.appState, session: nextSession };
+
+    if (
+      nextSession.tag === 'live'
+      && nextSession.leg.tag === 'draining'
+      && !(prevSession.tag === 'live' && prevSession.leg.tag === 'draining')
+    ) {
+      this.logger?.log({ event: 'reconnect', phase: 'draining', reason: nextSession.leg.reason }, nowMs);
+    } else if (
+      nextSession.tag === 'live'
+      && nextSession.leg.tag === 'reconnecting'
+      && !(prevSession.tag === 'live' && prevSession.leg.tag === 'reconnecting' && prevSession.leg.attempt === nextSession.leg.attempt)
+    ) {
+      this.logger?.log({ event: 'reconnect', phase: 'reconnecting', attempt: nextSession.leg.attempt }, nowMs);
+    }
+
+    if (nextSession.tag === 'stopping' && nextSession.reason === 'error' && prevSession.tag !== 'stopping') {
+      if (event.tag === 'leg_closed') {
+        const code = prevSession.tag === 'live' && prevSession.leg.tag === 'reconnecting'
+          ? 'reconnect_failed'
+          : (event.code !== undefined ? String(event.code) : 'ws_close');
+
+        this.logger?.log({
+          event: 'error',
+          code,
+          message: nextSession.errorMessage ?? 'Voice session closed with error.',
+        }, nowMs);
+      } else if (event.tag === 'tick') {
+        this.logger?.log({
+          event: 'error',
+          code: 'startup_timeout',
+          message: nextSession.errorMessage ?? 'Voice connection timed out.',
+        }, nowMs);
+      }
+    }
+
+    if ((prevSession.tag === 'connecting' || prevSession.tag === 'live') && nextSession.tag === 'stopping' && !this.runEndedLogged) {
+      this.logSessionEnd(prevSession, nextSession, nowMs);
+    }
+
+    if (event.tag === 'resources_closed' && nextSession.tag === 'idle') {
+      this.logger = undefined;
+    }
 
     for (const effect of transition.effects) {
       this.runSessionEffect(effect);
     }
 
-    if (transition.state.tag === 'stopping' && event.tag !== 'stop_requested') {
+    if (nextSession.tag === 'stopping' && event.tag !== 'stop_requested') {
       const gen = this.generation;
       this.stopTickLoop();
       this.dispatchLedger({ tag: 'session_stopped' }, nowMs);
@@ -379,6 +601,49 @@ export class VoiceRuntime {
     }
 
     if (changed) this.emitUi(nowMs);
+  }
+
+  private logSessionEnd(
+    prevSession: Extract<SessionState, { readonly tag: 'connecting' | 'live' }>,
+    nextSession: Extract<SessionState, { readonly tag: 'stopping' }>,
+    nowMs: number,
+  ): void {
+    this.runEndedLogged = true;
+    this.logger?.flushTranscripts(undefined, nowMs);
+
+    let durationSeconds = 0;
+    let usage = emptyUsage();
+    let estimatedUsd = 0;
+
+    if (prevSession.tag === 'live') {
+      const elapsed = Math.max(0, Math.floor((nowMs - prevSession.startedAtMs) / 1000));
+      durationSeconds = Math.max(prevSession.usage.audioSeconds, elapsed);
+      usage = prevSession.usage;
+      estimatedUsd = prevSession.caps.billingUnit === 'duration'
+        ? estimateSessionUsd(prevSession.caps, { ...prevSession.usage, audioSeconds: durationSeconds })
+        : prevSession.usage.estimatedUsd;
+    } else {
+      durationSeconds = Math.max(0, Math.floor((nowMs - prevSession.startedAtMs) / 1000));
+    }
+
+    const endPayload: Extract<VoiceLogPayload, { readonly event: 'session_end' }> = nextSession.errorMessage
+      ? {
+          event: 'session_end',
+          reason: nextSession.reason,
+          durationSeconds,
+          usage,
+          estimatedUsd,
+          error: nextSession.errorMessage,
+        }
+      : {
+          event: 'session_end',
+          reason: nextSession.reason,
+          durationSeconds,
+          usage,
+          estimatedUsd,
+        };
+
+    this.logger?.log(endPayload, nowMs);
   }
 
   private dispatchLedger(event: LedgerEvent, nowMs = this.now()): void {
@@ -440,6 +705,12 @@ export class VoiceRuntime {
               this.seenDeviceWarnings.add(key);
 
               const nowMs = this.now();
+              this.logger?.log({
+                event: 'device_warning',
+                reason: warning.reason,
+                input: warning.input,
+                output: warning.output,
+              }, nowMs);
               this.deviceWarning = {
                 message: formatDeviceWarning(warning),
                 expiresAtMs: nowMs + DEVICE_WARNING_TTL_MS,
@@ -447,7 +718,9 @@ export class VoiceRuntime {
               this.emitUi(nowMs);
             }),
             host.onError(message => {
-              if (gen === this.generation) this.dispatchSession({ tag: 'fatal_error', message });
+              if (gen !== this.generation) return;
+              this.logger?.log({ event: 'error', code: 'audio_host', message });
+              this.dispatchSession({ tag: 'fatal_error', message });
             }),
           ];
 
@@ -455,6 +728,7 @@ export class VoiceRuntime {
         }).catch(error => {
           if (gen !== this.generation) return;
           const message = error instanceof Error ? error.message : 'Rust audio host failed to start.';
+          this.logger?.log({ event: 'error', code: 'audio_host_start', message });
           this.dispatchSession({ tag: 'fatal_error', message });
         });
         break;
@@ -507,6 +781,7 @@ export class VoiceRuntime {
         void this.teardownHost();
         break;
       case 'set_host_mute':
+        this.logger?.log({ event: 'mic_toggle', muted: effect.muted });
         this.host?.setMuted(effect.muted);
         break;
       case 'write_playback':
@@ -549,9 +824,17 @@ export class VoiceRuntime {
         if (this.activeCtx) this.deps.piBridge.abortTurn(this.activeCtx);
         break;
       case 'send_tool_result':
+        this.logger?.log({
+          event: 'tool_result',
+          callId: effect.callId,
+          name: effect.name,
+          isError: effect.isError,
+          result: effect.result,
+        });
         this.ws?.sendToolResult(effect.callId, effect.name, effect.result, effect.isError);
         break;
       case 'send_context_text':
+        this.logger?.log({ event: 'context_text', text: effect.text });
         this.ws?.sendContextText(effect.text);
         break;
       case 'update_tools':

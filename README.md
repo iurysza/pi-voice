@@ -49,7 +49,8 @@ pi
 | `/voice mute` (or `Alt+M`) | Soft-mute/unmute microphone while keeping CoreAudio & AEC3 warm. |
 | `/voice mode <duplex\|live>` | View or save default mode (`duplex` = `gemini-live-duplex-1`, `live` = `gemini-live-1`). |
 | `/voice settings` | Configure mode, Gemini voice, thinking level, Duplex style, Google Search, idle auto-stop, and audio devices. |
-| `/voice status` | Show active mode, model, duration, estimated cost, and running Pi task. |
+| `/voice status` | Show active mode, model, duration, estimated cost, running Pi task, and session log path. |
+| `/voice log` | Show the current Pi session's persistent voice transcript and debug log path. |
 
 ## Modes & Cost
 
@@ -78,6 +79,12 @@ pi
 ```
 
 Legacy v1 keys (`provider`, `halfDuplex`, `vadThreshold`, `audioHost`, etc.) are automatically migrated on load and pruned on save.
+
+## Session debug logs (`~/.local/state/pi-voice/sessions/`)
+
+Each voice run appends structured JSONL events (session start/end, finalized user and model transcripts, tool calls and results, Pi delegation steps, reconnects, device warnings, and usage) to `~/.local/state/pi-voice/sessions/<piSessionId>.jsonl` (or `ephemeral-<timestamp>-<id>.jsonl` when no Pi session ID exists; override the directory with `PI_VOICE_LOG_DIR`).
+
+Starting voice also appends a `pi-voice.session` custom entry to the Pi session JSONL pointing back to the voice log path without adding anything to LLM context. Run `/voice log` or `/voice status` to view the active log path. API keys, auth headers, and raw audio payloads are never written to the log.
 
 ## Development
 

@@ -12,7 +12,12 @@ import {
 } from '../src/core/view-model.ts';
 import type { AudioHostPort } from '../src/shell/audio-client.ts';
 import { createPiBridge } from '../src/shell/pi-bridge.ts';
-import { VoiceRuntime } from '../src/shell/runtime.ts';
+import { VoiceRuntime, type SessionLogStartInfo } from '../src/shell/runtime.ts';
+import {
+  VOICE_SESSION_ENTRY_TYPE,
+  resolveDeterministicSessionLogPath,
+  resolveVoiceLogDir,
+} from '../src/shell/session-log.ts';
 import {
   loadSettings,
   readGeminiApiKey,
@@ -34,6 +39,7 @@ export interface VoiceExtensionDeps {
   readonly apiKey?: Redacted.Redacted<string>;
   readonly settings?: VoiceSettings;
   readonly settingsPath?: string;
+  readonly logDir?: string;
   readonly now?: () => number;
 }
 
@@ -119,6 +125,8 @@ export default function voiceExtension(pi: ExtensionAPI, deps: VoiceExtensionDep
     createSocket?: CreateSocket;
     now?: () => number;
     muteHint: () => string | null;
+    logDir?: string;
+    onSessionLogStart: (info: SessionLogStartInfo) => void;
   } = {
     piBridge,
     ui: {
@@ -130,6 +138,15 @@ export default function voiceExtension(pi: ExtensionAPI, deps: VoiceExtensionDep
       },
     },
     muteHint: () => muteHint,
+    onSessionLogStart: info => {
+      try {
+        if (typeof pi.appendEntry === 'function') {
+          pi.appendEntry(VOICE_SESSION_ENTRY_TYPE, info);
+        }
+      } catch {
+        // Never disrupt a voice session if Pi session entry persistence fails.
+      }
+    },
   };
 
   if (deps.startAudioHost) runtimeDeps.startAudioHost = deps.startAudioHost;
@@ -139,6 +156,8 @@ export default function voiceExtension(pi: ExtensionAPI, deps: VoiceExtensionDep
   if (deps.createSocket) runtimeDeps.createSocket = deps.createSocket;
 
   if (deps.now) runtimeDeps.now = deps.now;
+
+  if (deps.logDir) runtimeDeps.logDir = deps.logDir;
 
   const runtime = new VoiceRuntime(runtimeDeps);
 
@@ -198,21 +217,29 @@ export default function voiceExtension(pi: ExtensionAPI, deps: VoiceExtensionDep
     await runtime.start(startOptions);
   }
 
-  function formatStatusSummary(settings: VoiceSettings): string {
+  function currentLogPath(ctx?: ExtensionContext): string | undefined {
+    if (runtime.isActive() && runtime.logPath) return runtime.logPath;
+
+    return resolveDeterministicSessionLogPath(ctx?.sessionManager?.getSessionId?.(), deps.logDir) ?? runtime.logPath;
+  }
+
+  function formatStatusSummary(settings: VoiceSettings, ctx?: ExtensionContext): string {
     const { session, ledger } = runtime.state;
+    const logPath = currentLogPath(ctx);
+    const logSuffix = logPath ? ` · log: ${logPath}` : '';
 
     if (session.tag === 'idle') {
       const caps = capabilitiesForMode(settings.mode, settings.model || undefined);
       const errSuffix = session.lastError ? ` · last error: ${session.lastError}` : '';
 
-      return `Voice inactive (next: ${caps.mode} / ${caps.model}, voice ${settings.voice})${errSuffix}`;
+      return `Voice inactive (next: ${caps.mode} / ${caps.model}, voice ${settings.voice})${errSuffix}${logSuffix}`;
     }
 
     if (session.tag === 'connecting') {
-      return `Voice connecting (${session.caps.mode} / ${session.caps.model})`;
+      return `Voice connecting (${session.caps.mode} / ${session.caps.model})${logSuffix}`;
     }
 
-    if (session.tag === 'stopping') return 'Voice stopping';
+    if (session.tag === 'stopping') return `Voice stopping${logSuffix}`;
 
     const elapsed = Math.max(0, Math.floor(((deps.now ?? Date.now)() - session.startedAtMs) / 1000));
     const seconds = Math.max(session.usage.audioSeconds, elapsed);
@@ -223,13 +250,13 @@ export default function voiceExtension(pi: ExtensionAPI, deps: VoiceExtensionDep
 
     const taskNote = ledger.tag === 'running' ? ` · task ${ledger.taskId}: ${ledger.summary}` : '';
 
-    return `Voice live · ${session.caps.mode} (${session.caps.model}) · mic ${session.mic} · ${formatDuration(seconds)} · ${formatUsd(usd)}${taskNote}`;
+    return `Voice live · ${session.caps.mode} (${session.caps.model}) · mic ${session.mic} · ${formatDuration(seconds)} · ${formatUsd(usd)}${taskNote}${logSuffix}`;
   }
 
   pi.registerCommand('voice', {
-    description: 'Live voice: start [duplex|live], stop, mute, mode <duplex|live>, settings, status',
+    description: 'Live voice: start [duplex|live], stop, mute, mode <duplex|live>, settings, status, log',
     getArgumentCompletions: prefix => {
-      const options = ['start', 'start duplex', 'start live', 'stop', 'mute', 'mode', 'mode duplex', 'mode live', 'settings', 'status'];
+      const options = ['start', 'start duplex', 'start live', 'stop', 'mute', 'mode', 'mode duplex', 'mode live', 'settings', 'status', 'log'];
       const matches = options.flatMap(value => value.startsWith(prefix) ? [{ value, label: value }] : []);
 
       return matches.length > 0 ? matches : null;
@@ -280,7 +307,19 @@ export default function voiceExtension(pi: ExtensionAPI, deps: VoiceExtensionDep
 
       if (verb === 'status') {
         const settings = await resolveSettings(ctx);
-        ctx.ui.notify(formatStatusSummary(settings), 'info');
+        ctx.ui.notify(formatStatusSummary(settings, ctx), 'info');
+
+        return;
+      }
+
+      if (verb === 'log') {
+        const logPath = currentLogPath(ctx);
+
+        if (logPath) {
+          ctx.ui.notify(`Voice log: ${logPath}`, 'info');
+        } else {
+          ctx.ui.notify(`Voice logs: ${resolveVoiceLogDir(deps.logDir ? { logDir: deps.logDir } : undefined)}`, 'info');
+        }
 
         return;
       }
@@ -359,6 +398,7 @@ export default function voiceExtension(pi: ExtensionAPI, deps: VoiceExtensionDep
     stopMenu?.();
     stopMenu = subscribeVoiceMenu(pi.events);
     await runtime.stop();
+    runtime.clearLastLogPath();
   });
 
   pi.on('session_shutdown', async () => {

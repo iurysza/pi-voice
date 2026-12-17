@@ -1,6 +1,7 @@
 import { spawn, execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Option, Schema } from 'effect';
 import { CAPTURE_FRAME_BYTES, CAPTURE_FRAME_MS, GEMINI_INPUT_RATE } from '../core/live-interactions.ts';
@@ -72,23 +73,30 @@ const DeviceListSchema = Schema.Struct({
   output: Schema.optionalKey(Schema.Struct({ name: Schema.NullOr(Schema.String) })),
 });
 
-export function resolveHostBinaryPath(): string {
+const MAX_HOST_SEARCH_DEPTH = 6;
+
+export function resolveHostBinaryPath(fromUrl: string | URL = import.meta.url): string {
   const envOverride = process.env.PI_VOICE_HOST?.trim();
 
   if (envOverride) return envOverride;
 
   const binaryName = process.platform === 'win32' ? 'pi-voice-host.exe' : 'pi-voice-host';
+  const startDir = dirname(fileURLToPath(fromUrl));
+  let dir = startDir;
 
-  const candidates = [
-    fileURLToPath(new URL(`../../../host/target/release/${binaryName}`, import.meta.url)),
-    fileURLToPath(new URL(`../../host/target/release/${binaryName}`, import.meta.url)),
-  ];
+  for (let depth = 0; depth <= MAX_HOST_SEARCH_DEPTH; depth += 1) {
+    const candidate = join(dir, 'host', 'target', 'release', binaryName);
 
-  for (const candidate of candidates) {
     if (existsSync(candidate)) return candidate;
+
+    const parent = dirname(dir);
+
+    if (parent === dir) break;
+
+    dir = parent;
   }
 
-  return candidates[0] ?? binaryName;
+  return join(startDir, '..', '..', '..', 'host', 'target', 'release', binaryName);
 }
 
 export function listAudioDevices(binaryPath = resolveHostBinaryPath()): AudioDeviceInfo | undefined {

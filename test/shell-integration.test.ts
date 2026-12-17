@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import type { ExtensionAPI, MessageRenderer } from '@earendil-works/pi-coding-agent';
 import { Redacted } from 'effect';
 import voiceExtension from '../extensions/voice.ts';
@@ -10,11 +11,44 @@ import { CAPTURE_FRAME_BYTES } from '../src/core/live-interactions.ts';
 import { DELEGATION_CUSTOM_TYPE } from '../src/core/prompt.ts';
 import {
   createFakeAudioHost,
+  resolveHostBinaryPath,
   startAudioHost,
   type DeviceWarning,
 } from '../src/shell/audio-client.ts';
 import { createFakeLiveSessionPort } from '../src/shell/ws-client.ts';
 import { runScriptedCustom } from './overlay-driver.ts';
+
+test('resolveHostBinaryPath finds host binary from dist/src/shell and nested dist/.reload/<hash>/src/shell', t => {
+  const prevEnv = process.env.PI_VOICE_HOST;
+  delete process.env.PI_VOICE_HOST;
+  t.after(() => {
+    if (prevEnv === undefined) delete process.env.PI_VOICE_HOST;
+    else process.env.PI_VOICE_HOST = prevEnv;
+  });
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-host-resolve-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const binaryName = process.platform === 'win32' ? 'pi-voice-host.exe' : 'pi-voice-host';
+  const expectedBinary = path.join(root, 'host', 'target', 'release', binaryName);
+  const normalModuleUrl = pathToFileURL(path.join(root, 'dist', 'src', 'shell', 'audio-client.js'));
+  const reloadHash = 'a'.repeat(64);
+  const reloadModuleUrl = pathToFileURL(path.join(root, 'dist', '.reload', reloadHash, 'src', 'shell', 'audio-client.js'));
+
+  // Before the binary exists, falls back to the default 3-level ancestor candidate.
+  assert.equal(resolveHostBinaryPath(normalModuleUrl), expectedBinary);
+
+  fs.mkdirSync(path.dirname(expectedBinary), { recursive: true });
+  fs.writeFileSync(expectedBinary, '');
+
+  // Resolves from both normal dist/src/shell/ and hot-reloaded dist/.reload/<sha256>/src/shell/.
+  assert.equal(resolveHostBinaryPath(normalModuleUrl), expectedBinary);
+  assert.equal(resolveHostBinaryPath(reloadModuleUrl), expectedBinary);
+
+  // PI_VOICE_HOST env override still wins.
+  process.env.PI_VOICE_HOST = '/custom/pi-voice-host';
+  assert.equal(resolveHostBinaryPath(reloadModuleUrl), '/custom/pi-voice-host');
+});
 
 test('audio-client spawns host with 16kHz/40ms flags, passes exact 1280B frames, and sends M/U/F on fd 3', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-host-mock-'));

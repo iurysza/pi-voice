@@ -13,20 +13,56 @@ export type VoiceMenuState = {
 
 export async function showVoiceMenu(ui: OverlayUi, state: VoiceMenuState): Promise<VoiceCommand | undefined> {
   const otherMode: VoiceMode = state.mode === 'duplex' ? 'live' : 'duplex';
+  const otherLabel = otherMode === 'duplex' ? 'Switch to Duplex' : 'Switch to Live';
+
+  const startDuplexItem = {
+    key: 's',
+    label: state.mode === 'duplex' ? 'Start Duplex (default)' : 'Start Duplex',
+    description: 'gemini-live-duplex-1 · full-duplex',
+    value: 'start duplex' as const,
+  };
+
+  const startLiveItem = {
+    key: 'l',
+    label: state.mode === 'live' ? 'Start Live (default)' : 'Start Live',
+    description: 'gemini-live-1 · low-cost / multilingual',
+    value: 'start live' as const,
+  };
+
+  const settingsItem = {
+    key: 'g',
+    label: 'Settings',
+    description: 'mode, voice, persona, devices',
+    value: 'settings' as const,
+  };
 
   const items = state.active
     ? [
-        { key: 'x', label: 'Stop', description: state.status ?? 'listening', value: 'stop' as const },
-        { key: 'm', label: state.muted ? 'Unmute' : 'Mute', description: state.muted ? 'microphone muted' : 'microphone open', value: 'mute' as const },
-        { key: 'w', label: `Switch to ${otherMode}`, description: otherMode === 'duplex' ? 'full-duplex (gemini-live-duplex-1)' : 'low-cost multilingual (gemini-live-1)', value: `start ${otherMode}` as VoiceCommand },
-        { key: 'i', label: 'Status', description: 'show active session and cost', value: 'status' as const },
-        { key: 't', label: 'Settings', description: 'mode, voice, style, idle guard', value: 'settings' as const },
+        {
+          key: 'm',
+          label: state.muted ? 'Unmute' : 'Mute',
+          description: state.muted ? 'microphone muted' : 'microphone open',
+          value: 'mute' as const,
+        },
+        {
+          key: 'w',
+          label: otherLabel,
+          description: otherMode === 'duplex'
+            ? 'full-duplex · gemini-live-duplex-1'
+            : 'low-cost / multilingual · gemini-live-1',
+          value: `start ${otherMode}` as VoiceCommand,
+        },
+        settingsItem,
+        {
+          key: 'x',
+          label: 'Stop',
+          description: state.status ?? 'listening',
+          value: 'stop' as const,
+        },
       ]
-    : [
-        { key: 's', label: `Start (${state.mode})`, description: state.mode === 'duplex' ? 'full-duplex · gemini-live-duplex-1' : 'turn-based · gemini-live-1', value: 'start' as const },
-        { key: 'w', label: `Start ${otherMode}`, description: otherMode === 'duplex' ? 'full-duplex · gemini-live-duplex-1' : 'low-cost multilingual · gemini-live-1', value: `start ${otherMode}` as VoiceCommand },
-        { key: 't', label: 'Settings', description: 'mode, voice, style, idle guard', value: 'settings' as const },
-      ];
+    : state.mode === 'live'
+      ? [startLiveItem, startDuplexItem, settingsItem]
+      : [startDuplexItem, startLiveItem, settingsItem];
 
   return presentOverlay(ui, (theme, done) => new ActionMenu('Voice', items, theme, done, {
     subtitle: state.status ?? `Inactive · default mode: ${state.mode}`,

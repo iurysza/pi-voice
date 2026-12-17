@@ -131,7 +131,7 @@ export interface SessionConfig {
 }
 
 export const DEFAULT_SESSION_CONFIG: SessionConfig = {
-  duplexIdleTimeoutMs: 5 * 60 * 1000,
+  duplexIdleTimeoutMs: 2 * 60 * 1000,
   startupTimeoutMs: 15_000,
   maxReconnectAttempts: 3,
 };

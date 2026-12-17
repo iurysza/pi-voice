@@ -20,6 +20,7 @@ import {
   sampleAudioLevels,
 } from '../src/core/view-model.ts';
 import { renderDelegation } from '../src/shell/ui/delegation-renderer.ts';
+import { showVoiceMenu } from '../src/shell/ui/voice-menu.ts';
 import { showVoiceSettings } from '../src/shell/ui/voice-settings-panel.ts';
 import { renderVoiceStrip } from '../src/shell/ui/voice-strip.ts';
 import { runScriptedCustom } from './overlay-driver.ts';
@@ -308,36 +309,147 @@ test('delegation cards render normal and steered tasks cleanly across widths 10.
   }
 });
 
-test('settings panel exposes Duplex-native controls with zero dead VAD or OpenAI rows and saves cleanly', async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-panel-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const settingsPath = path.join(dir, 'settings.json');
-  fs.writeFileSync(settingsPath, JSON.stringify({ halfDuplex: true, vadThreshold: 0.5, voice: 'Aoede' }));
-
-  const ui = {
-    overlayKeys: ['g', 'a'], // toggle Google Search, then Save changes
+function makeScriptedSettingsUi(keys: string[], editorReply?: string) {
+  return {
+    overlayKeys: [...keys],
     overlayFrames: [] as string[][],
     notices: [] as Array<{ message: string; level: string }>,
     async custom<A>(factory: Parameters<typeof runScriptedCustom<A>>[0], options?: { overlay?: boolean }) {
       return runScriptedCustom(factory, options, this);
     },
-    async editor() { return undefined; },
+    async editor() { return editorReply; },
     notify(message: string, level = 'info') { this.notices.push({ message, level }); },
   };
+}
 
-  const result = await showVoiceSettings(ui, settingsPath, { sessionLive: false });
+test('settings panel shows 5 minimal top-level rows, hides Conversation in Live mode, and saves sparsely', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-panel-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const settingsPath = path.join(dir, 'settings.json');
+  fs.writeFileSync(settingsPath, JSON.stringify({ halfDuplex: true, vadThreshold: 0.5, voice: 'Aoede' }));
+
+  // Open Advanced -> toggle Google Search -> Esc back -> Save changes.
+  const ui = makeScriptedSettingsUi(['x', 'g', '\x1b', 's']);
+
+  const result = await showVoiceSettings(ui, settingsPath, {
+    sessionLive: false,
+    listDevices: () => undefined,
+  });
+
   assert.equal(result.saved, true);
+  assert.equal(result.restart, false);
 
   const firstFrame = (ui.overlayFrames[0] ?? []).map(stripTerminalSequences).join('\n');
-  assert.match(firstFrame, /Mode/);
-  assert.match(firstFrame, /Thinking level/);
-  assert.match(firstFrame, /Duplex style/);
-  assert.match(firstFrame, /Google Search/);
-  assert.match(firstFrame, /Duplex idle auto-stop/);
-  assert.equal(/Speech threshold|Echo guard|Playback padding|Provider/.test(firstFrame), false);
+  assert.match(firstFrame, /\[d\] Mode/);
+  assert.match(firstFrame, /\[v\] Voice/);
+  assert.match(firstFrame, /\[c\] Conversation/);
+  assert.match(firstFrame, /\[a\] Audio devices\s+System default/);
+  assert.match(firstFrame, /\[p\] Persona/);
+  assert.match(firstFrame, /\[x\] Advanced ›/);
+  assert.match(firstFrame, /\[s\] Save changes/);
 
-  const saved = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as Record<string, unknown>;
-  assert.equal(saved.googleSearch, true);
-  assert.equal('halfDuplex' in saved, false);
-  assert.equal('vadThreshold' in saved, false);
+  // Advanced / dead controls are NOT in the top-level menu.
+  assert.equal(/\[t\] Thinking level|\[g\] Google Search|\[i\] Duplex idle|Base prompt|Mute shortcut|Speech threshold|Echo guard|Provider/.test(firstFrame), false);
+
+  // Advanced submenu exposes power controls and defaults.
+  const allFrames = ui.overlayFrames.map(frame => frame.map(stripTerminalSequences).join('\n'));
+  const advancedFrame = allFrames.find(frame => frame.includes('Voice › Advanced')) ?? '';
+  assert.match(advancedFrame, /Thinking level\s+Low \[default\]/);
+  assert.match(advancedFrame, /Duplex idle auto-stop\s+2 min \[default\]/);
+  assert.match(advancedFrame, /Google Search\s+Off/);
+  assert.match(advancedFrame, /Base prompt\s+Default peer prompt/);
+  assert.match(advancedFrame, /UI & shortcut/);
+  assert.match(advancedFrame, /Reset all to defaults/);
+
+  // Modified indicator appears on Save changes after editing.
+  assert.ok(allFrames.some(frame => frame.includes('Save changes *') && frame.includes('(modified)')));
+
+  // Sparse persistence: ONLY googleSearch override is stored; legacy keys pruned.
+  assert.deepEqual(JSON.parse(fs.readFileSync(settingsPath, 'utf8')), { googleSearch: true });
+
+  // Switching to Live mode hides Conversation row.
+  const liveUi = makeScriptedSettingsUi(['d', '2', '\x1b']);
+  await showVoiceSettings(liveUi, settingsPath, { listDevices: () => undefined });
+  const liveFrames = liveUi.overlayFrames.map(frame => frame.map(stripTerminalSequences).join('\n'));
+  const afterLiveSwitch = liveFrames.find(frame => frame.includes('Live (gemini-live-1')) ?? '';
+  assert.ok(afterLiveSwitch.length > 0);
+  assert.equal(afterLiveSwitch.includes('[c] Conversation'), false);
+});
+
+test('settings panel Audio devices submenu, UI-only live save (no restart), and Reset to defaults', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-panel-sub-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const settingsPath = path.join(dir, 'settings.json');
+  fs.writeFileSync(settingsPath, JSON.stringify({ voice: 'Charon', thinkingLevel: 'high', duplexIdleTimeoutMin: 10 }));
+
+  // 1) Audio devices shows "<input> → <output>", opens 2-item submenu, saves device override.
+  const audioUi = makeScriptedSettingsUi(['a', 'i', 'S', 'h', 'u', 'r', 'e', '\r', '\x1b', 's']);
+
+  const audioResult = await showVoiceSettings(audioUi, settingsPath, {
+    sessionLive: false,
+    listDevices: () => ({ inputName: 'Mac Mic', outputName: 'AirPods' }),
+  });
+
+  assert.equal(audioResult.saved, true);
+  const initialAudioFrame = (audioUi.overlayFrames[0] ?? []).map(stripTerminalSequences).join('\n');
+  assert.match(initialAudioFrame, /Audio devices\s+Mac Mic → AirPods/);
+
+  const audioSubmenu = audioUi.overlayFrames
+    .map(frame => frame.map(stripTerminalSequences).join('\n'))
+    .find(frame => frame.includes('Voice › Audio devices')) ?? '';
+
+  assert.match(audioSubmenu, /\[i\] Input device/);
+  assert.match(audioSubmenu, /\[o\] Output device/);
+  assert.equal((JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as Record<string, unknown>).inputDevice, 'Shure');
+
+  // 2) Live session: changing only UI flag (Voice strip) saves WITHOUT prompting Restart Voice?.
+  const uiOnlyLive = makeScriptedSettingsUi(['x', 'u', 'w', '\x1b', '\x1b', 's']);
+  const uiOnlyResult = await showVoiceSettings(uiOnlyLive, settingsPath, { sessionLive: true, listDevices: () => undefined });
+  assert.equal(uiOnlyResult.saved, true);
+  assert.equal(uiOnlyResult.restart, false);
+  const uiOnlyFrames = uiOnlyLive.overlayFrames.map(frame => frame.map(stripTerminalSequences).join('\n'));
+  assert.equal(uiOnlyFrames.some(frame => frame.includes('Restart Voice?')), false);
+
+  // 3) Reset all to defaults restores DEFAULT_SETTINGS in draft, prompts Restart Voice? when live, and writes {}.
+  const resetUi = makeScriptedSettingsUi(['x', 'r', '\x1b', 's', 'r']);
+  const resetResult = await showVoiceSettings(resetUi, settingsPath, { sessionLive: true, listDevices: () => undefined });
+  assert.equal(resetResult.saved, true);
+  assert.equal(resetResult.restart, true);
+  assert.ok(resetUi.overlayFrames.some(frame => frame.map(stripTerminalSequences).join('\n').includes('Restart Voice?')));
+  assert.deepEqual(JSON.parse(fs.readFileSync(settingsPath, 'utf8')), {});
+});
+
+test('/voice action menu supports 1-key Start Duplex, Start Live, Settings, and active mode switching', async () => {
+  // Idle with default duplex: [s] Start Duplex (default), [l] Start Live, [g] Settings.
+  const idleDuplexUi = makeScriptedSettingsUi(['l']);
+  const pickedLive = await showVoiceMenu(idleDuplexUi, { active: false, muted: false, mode: 'duplex' });
+  assert.equal(pickedLive, 'start live');
+  const idleFrame = (idleDuplexUi.overlayFrames[0] ?? []).map(stripTerminalSequences).join('\n');
+  assert.match(idleFrame, /\[s\] Start Duplex \(default\)/);
+  assert.match(idleFrame, /\[l\] Start Live/);
+  assert.match(idleFrame, /\[g\] Settings/);
+
+  const idleStartDuplexUi = makeScriptedSettingsUi(['s']);
+  assert.equal(await showVoiceMenu(idleStartDuplexUi, { active: false, muted: false, mode: 'duplex' }), 'start duplex');
+
+  const idleSettingsUi = makeScriptedSettingsUi(['g']);
+  assert.equal(await showVoiceMenu(idleSettingsUi, { active: false, muted: false, mode: 'live' }), 'settings');
+
+  // Active on duplex: [m] Mute, [w] Switch to Live, [g] Settings, [x] Stop.
+  const activeDuplexUi = makeScriptedSettingsUi(['w']);
+  const switchToLive = await showVoiceMenu(activeDuplexUi, { active: true, muted: false, mode: 'duplex', status: 'duplex · live' });
+  assert.equal(switchToLive, 'start live');
+  const activeDuplexFrame = (activeDuplexUi.overlayFrames[0] ?? []).map(stripTerminalSequences).join('\n');
+  assert.match(activeDuplexFrame, /\[m\] Mute/);
+  assert.match(activeDuplexFrame, /\[w\] Switch to Live/);
+  assert.match(activeDuplexFrame, /\[g\] Settings/);
+  assert.match(activeDuplexFrame, /\[x\] Stop/);
+
+  // Active on live (muted): [m] Unmute, [w] Switch to Duplex, [g] Settings, [x] Stop.
+  const activeLiveUi = makeScriptedSettingsUi(['w']);
+  const switchToDuplex = await showVoiceMenu(activeLiveUi, { active: true, muted: true, mode: 'live', status: 'live · muted' });
+  assert.equal(switchToDuplex, 'start duplex');
+  const activeLiveFrame = (activeLiveUi.overlayFrames[0] ?? []).map(stripTerminalSequences).join('\n');
+  assert.match(activeLiveFrame, /\[m\] Unmute/);
+  assert.match(activeLiveFrame, /\[w\] Switch to Duplex/);
 });

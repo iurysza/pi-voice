@@ -63,10 +63,10 @@ export const DEFAULT_SETTINGS: VoiceSettings = {
   mode: 'duplex',
   model: '',
   voice: DEFAULT_GEMINI_VOICE,
-  thinkingLevel: 'medium',
+  thinkingLevel: 'low',
   duplexStyle: 'balanced',
   googleSearch: false,
-  duplexIdleTimeoutMin: 5,
+  duplexIdleTimeoutMin: 2,
   inputDevice: '',
   outputDevice: '',
   liveInstructions: '',
@@ -124,6 +124,25 @@ const OPENAI_TO_GEMINI_VOICE: Readonly<Record<string, string>> = {
 };
 
 const CREDENTIAL_KEYS = ['apiKey', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY'] as const;
+
+const LEGACY_V1_PROMPT_PATTERN = /delegate_to_pi|\[BACKEND\]/i;
+
+const SAVEABLE_PREFERENCE_KEYS: readonly (keyof SaveablePreferences)[] = [
+  'mode',
+  'model',
+  'voice',
+  'thinkingLevel',
+  'duplexStyle',
+  'googleSearch',
+  'duplexIdleTimeoutMin',
+  'inputDevice',
+  'outputDevice',
+  'liveInstructions',
+  'voiceInstructions',
+  'muteShortcut',
+  'showStrip',
+  'showStatusLine',
+];
 
 const GEMINI_WS_HOST = new URL(GEMINI_INTERACTIONS_WS_URL).hostname;
 
@@ -222,6 +241,20 @@ function migrateModeAndModel(
   return { mode: DEFAULT_SETTINGS.mode, model: '' };
 }
 
+function migrateBasePrompt(raw: string | undefined, diagnostics: string[]): string {
+  const trimmed = raw?.trim() ?? '';
+
+  if (!trimmed) return '';
+
+  if (LEGACY_V1_PROMPT_PATTERN.test(trimmed)) {
+    diagnostics.push('Ignored legacy v1 liveInstructions; using the default v2 peer prompt.');
+
+    return '';
+  }
+
+  return storedBasePrompt(trimmed);
+}
+
 function readField<A>(
   name: string,
   raw: unknown,
@@ -260,7 +293,7 @@ export function normalizeSettingsWithDiagnostics(raw: unknown): {
     duplexIdleTimeoutMin: readField('duplexIdleTimeoutMin', value.duplexIdleTimeoutMin, IdleTimeoutMin, DEFAULT_SETTINGS.duplexIdleTimeoutMin, diagnostics),
     inputDevice: value.inputDevice?.trim() ?? DEFAULT_SETTINGS.inputDevice,
     outputDevice: value.outputDevice?.trim() ?? DEFAULT_SETTINGS.outputDevice,
-    liveInstructions: storedBasePrompt(value.liveInstructions ?? DEFAULT_SETTINGS.liveInstructions),
+    liveInstructions: migrateBasePrompt(value.liveInstructions, diagnostics),
     voiceInstructions: value.voiceInstructions?.trim() ?? DEFAULT_SETTINGS.voiceInstructions,
     wsUrl: ws.url,
     muteShortcut: readField('muteShortcut', value.muteShortcut, MuteShortcut, DEFAULT_SETTINGS.muteShortcut, diagnostics),
@@ -414,6 +447,26 @@ const writeSettingsPatch = Effect.fn('writeSettingsPatch')(function*(
   });
 });
 
+function buildSparsePatch(preferences: SaveablePreferences): {
+  readonly set: Record<string, Json>;
+  readonly remove: readonly string[];
+} {
+  const set: Record<string, Json> = {};
+  const remove: string[] = [...LEGACY_KEYS_TO_PRUNE];
+
+  for (const key of SAVEABLE_PREFERENCE_KEYS) {
+    const value = preferences[key];
+
+    if (value !== DEFAULT_SETTINGS[key]) {
+      set[key] = value;
+    } else {
+      remove.push(key);
+    }
+  }
+
+  return { set, remove };
+}
+
 export const saveVoiceSettings = Effect.fn('saveVoiceSettings')(function*(
   preferences: SaveablePreferences,
   path = DEFAULT_SETTINGS_PATH,
@@ -421,14 +474,17 @@ export const saveVoiceSettings = Effect.fn('saveVoiceSettings')(function*(
   const payload = {
     ...preferences,
     model: normalizeModelId(preferences.model),
+    voice: preferences.voice.trim() || DEFAULT_GEMINI_VOICE,
     liveInstructions: storedBasePrompt(preferences.liveInstructions),
     voiceInstructions: preferences.voiceInstructions.trim(),
     inputDevice: preferences.inputDevice.trim(),
     outputDevice: preferences.outputDevice.trim(),
+    muteShortcut: preferences.muteShortcut.trim(),
   };
 
   const checked = decodeChecked(SaveablePreferences, payload, 'Invalid voice preferences.');
-  yield* writeSettingsPatch(checked, path, LEGACY_KEYS_TO_PRUNE);
+  const { set, remove } = buildSparsePatch(checked);
+  yield* writeSettingsPatch(set, path, remove);
 });
 
 export const saveVoiceMode = Effect.fn('saveVoiceMode')(function*(
@@ -436,7 +492,12 @@ export const saveVoiceMode = Effect.fn('saveVoiceMode')(function*(
   path = DEFAULT_SETTINGS_PATH,
 ) {
   const checked = decodeChecked(VoiceModeChoice, mode, 'Invalid voice mode.');
-  yield* writeSettingsPatch({ mode: checked, model: '' }, path, LEGACY_KEYS_TO_PRUNE);
+
+  if (checked === DEFAULT_SETTINGS.mode) {
+    yield* writeSettingsPatch({}, path, [...LEGACY_KEYS_TO_PRUNE, 'mode', 'model']);
+  } else {
+    yield* writeSettingsPatch({ mode: checked }, path, [...LEGACY_KEYS_TO_PRUNE, 'model']);
+  }
 });
 
 export type { DuplexStyle, ThinkingLevel, VoiceMode };

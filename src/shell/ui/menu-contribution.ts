@@ -16,7 +16,7 @@ export function subscribeVoiceMenu(events: ExtensionAPI['events']): () => void {
         { key: 'm', label: 'Mute or unmute', command: { name: 'voice', args: 'mute' } },
         { key: 'd', label: 'Duplex mode', command: { name: 'voice', args: 'start duplex' } },
         { key: 'l', label: 'Live mode', command: { name: 'voice', args: 'start live' } },
-        { key: 't', label: 'Settings', command: { name: 'voice', args: 'settings' } },
+        { key: 'g', label: 'Settings', command: { name: 'voice', args: 'settings' } },
       ],
     });
   });

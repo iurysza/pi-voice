@@ -14,6 +14,7 @@ import {
   type DeviceWarning,
 } from '../src/shell/audio-client.ts';
 import { createFakeLiveSessionPort } from '../src/shell/ws-client.ts';
+import { runScriptedCustom } from './overlay-driver.ts';
 
 test('audio-client spawns host with 16kHz/40ms flags, passes exact 1280B frames, and sends M/U/F on fd 3', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-host-mock-'));
@@ -208,6 +209,95 @@ test('voiceExtension wires commands, pi_run/steer/cancel bridge, reconnect, and 
   await commands.get('voice')!.handler('mode live', ctx);
   const savedAfterMode = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as Record<string, unknown>;
   assert.equal(savedAfterMode.mode, 'live');
+
+  await commands.get('voice')!.handler('stop', ctx);
+});
+
+test('/voice menu 1-key Start Duplex and live Switch to Live / Duplex preserves silent 3-turn carryover', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-switch-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const settingsPath = path.join(dir, 'settings.json');
+
+  const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<unknown> }>();
+  const wsClients: Array<ReturnType<typeof createFakeLiveSessionPort>> = [];
+
+  const overlayState = { overlayKeys: ['s'], overlayFrames: [] as string[][] };
+
+  const ui = {
+    theme: { fg: (_r: string, text: string) => text, bold: (text: string) => text },
+    setWidget() {},
+    setStatus() {},
+    notify() {},
+    async custom<A>(factory: Parameters<typeof runScriptedCustom<A>>[0], options?: { overlay?: boolean }) {
+      return runScriptedCustom(factory, options, overlayState);
+    },
+    async editor() { return undefined; },
+  };
+
+  const api = {
+    events: { emit() {}, on() { return () => {}; } },
+    registerMessageRenderer(_name: string, _renderer: MessageRenderer) {},
+    registerCommand(name: string, spec: { handler: (args: string, ctx: unknown) => Promise<unknown> }) { commands.set(name, spec); },
+    registerShortcut() {},
+    on() { return () => {}; },
+    sendMessage() {},
+  };
+
+  const ctx = {
+    mode: 'tui',
+    ui,
+    isIdle: () => true,
+    hasPendingMessages: () => false,
+    abort: () => {},
+    sessionManager: {
+      getBranch: () => [
+        { type: 'message', message: { role: 'user', content: 'Check auth tests' } },
+        { type: 'message', message: { role: 'assistant', content: 'All 12 auth tests passed.' } },
+      ],
+    },
+  };
+
+  voiceExtension(api as unknown as ExtensionAPI, {
+    startAudioHost: async () => createFakeAudioHost(),
+    createWsClient: () => {
+      const client = createFakeLiveSessionPort();
+      wsClients.push(client);
+
+      return client;
+    },
+    apiKey: Redacted.make('test-key'),
+    settingsPath,
+  });
+
+  // 1) Idle -> /voice -> [s] Start Duplex.
+  await commands.get('voice')!.handler('', ctx);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(wsClients.length, 1);
+  const firstOpen = wsClients[0]!.sent[0] as Record<string, unknown>;
+  assert.equal(firstOpen.model, 'gemini-live-duplex-1');
+  assert.equal((firstOpen.generation_config as Record<string, unknown>).thinking_level, 'low');
+  wsClients[0]!.emitEvent({ tag: 'created', interactionId: 'ix_dup_1' });
+
+  // 2) Active Duplex -> /voice -> [w] Switch to Live (carries over last 3 turns silently).
+  overlayState.overlayKeys.push('w');
+  await commands.get('voice')!.handler('', ctx);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(wsClients.length, 2);
+  const liveOpen = wsClients[1]!.sent[0] as Record<string, unknown>;
+  assert.equal(liveOpen.model, 'gemini-live-1');
+  assert.equal(liveOpen.input_mode, 'silent');
+  assert.match(JSON.stringify(liveOpen.input), /Check auth tests/);
+  wsClients[1]!.emitEvent({ tag: 'created', interactionId: 'ix_live_1' });
+
+  // 3) Active Live -> /voice -> [w] Switch back to Duplex.
+  overlayState.overlayKeys.push('w');
+  await commands.get('voice')!.handler('', ctx);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(wsClients.length, 3);
+  const duplexAgain = wsClients[2]!.sent[0] as Record<string, unknown>;
+  assert.equal(duplexAgain.model, 'gemini-live-duplex-1');
+  assert.equal(duplexAgain.input_mode, 'silent');
+  assert.match(JSON.stringify(duplexAgain.input), /All 12 auth tests passed/);
 
   await commands.get('voice')!.handler('stop', ctx);
 });

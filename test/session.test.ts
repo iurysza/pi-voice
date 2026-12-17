@@ -58,7 +58,8 @@ test('transparent reconnection preserves interactionId, mic, usage, and keeps Au
   assert.ok(Math.abs(reconnected.state.usage.estimatedUsd - 0.09) < 1e-6);
 });
 
-test('duplex 5-minute idle guard pauses only when duplex, idle, silent, and no Pi task is active', () => {
+test('duplex 2-minute idle guard pauses only when duplex, idle, silent, and no Pi task is active', () => {
+  assert.equal(DEFAULT_SESSION_CONFIG.duplexIdleTimeoutMs, 2 * 60 * 1000);
   const start = 10_000;
   let duplex = startLiveSession('duplex', start);
   const idleDeadline = start + 200 + DEFAULT_SESSION_CONFIG.duplexIdleTimeoutMs;

@@ -8,6 +8,27 @@ export const LEVEL_HISTORY_MAX = 40;
 
 export const LEVEL_SAMPLE_MS = 100;
 
+export const DEVICE_WARNING_TTL_MS = 5_000;
+
+export interface TransientWarning {
+  readonly message: string;
+  readonly expiresAtMs: number;
+}
+
+export function formatDeviceWarning(warning: {
+  readonly reason: string;
+  readonly input: string;
+  readonly output: string;
+}): string {
+  const pair = warning.input && warning.output ? ` (${warning.input} → ${warning.output})` : '';
+
+  if (warning.reason === 'separate_clock_domains') {
+    return `Separate audio clocks${pair}; echo cancellation may degrade.`;
+  }
+
+  return `Audio device warning${pair}: ${warning.reason}`;
+}
+
 export const METER_FLOOR = 0.02;
 
 export const METER_FULL_SCALE = 0.5;
@@ -250,6 +271,7 @@ export interface VoiceStripView {
   readonly startedAtMs: number;
   readonly taskPill?: string;
   readonly costReadout?: string;
+  readonly warning?: string;
   readonly captions: readonly DisplayCaptionLine[];
 }
 
@@ -257,6 +279,7 @@ export interface ViewModelOptions {
   readonly nowMs: number;
   readonly muteHint: string | null;
   readonly animations: boolean;
+  readonly deviceWarning?: TransientWarning;
 }
 
 export function projectVoiceStrip(
@@ -284,8 +307,12 @@ export function projectVoiceStrip(
     };
   }
 
+  const activeWarning = options.deviceWarning && options.nowMs < options.deviceWarning.expiresAtMs
+    ? options.deviceWarning.message
+    : undefined;
+
   if (session.tag === 'connecting') {
-    return {
+    const connectingView: VoiceStripView = {
       phase: 'connecting',
       activity: 'connecting',
       modeLabel: session.caps.mode,
@@ -298,6 +325,8 @@ export function projectVoiceStrip(
       startedAtMs: session.startedAtMs,
       captions: [],
     };
+
+    return activeWarning ? { ...connectingView, warning: activeWarning } : connectingView;
   }
 
   if (session.tag === 'stopping') {
@@ -329,8 +358,8 @@ export function projectVoiceStrip(
   const costReadout = `${formatDuration(trackedSeconds)} · ${costPrefix}${formatUsd(estimatedUsd)}`;
   const taskPill = formatTaskPill(ledger, options.nowMs);
 
-  const baseView = {
-    phase: 'live' as const,
+  const baseView: VoiceStripView = {
+    phase: 'live',
     activity: presentation?.label ?? 'listening',
     modeLabel: session.caps.mode,
     micLive: session.mic === 'open',
@@ -344,5 +373,11 @@ export function projectVoiceStrip(
     captions: visibleCaptionLines(captions, 2),
   };
 
-  return taskPill ? { ...baseView, taskPill } : baseView;
+  if (taskPill && activeWarning) return { ...baseView, taskPill, warning: activeWarning };
+
+  if (taskPill) return { ...baseView, taskPill };
+
+  if (activeWarning) return { ...baseView, warning: activeWarning };
+
+  return baseView;
 }

@@ -25,14 +25,18 @@ import {
   type TaskLedgerState,
 } from '../core/task-ledger.ts';
 import {
+  DEVICE_WARNING_TTL_MS,
   LEVEL_SAMPLE_MS,
   emptyAudioLevels,
+  formatDeviceWarning,
   peakOf,
   projectVoiceStrip,
   sampleAudioLevels,
   statusPresentation,
   type AudioLevels,
   type StatusPresentation,
+  type TransientWarning,
+  type ViewModelOptions,
   type VoiceStripView,
 } from '../core/view-model.ts';
 import { startAudioHost, type AudioHostPort } from './audio-client.ts';
@@ -96,6 +100,8 @@ export class VoiceRuntime {
   private sessionConfig: SessionConfig = DEFAULT_SESSION_CONFIG;
   private micPeakSinceTick = 0;
   private speakerPeakSinceTick = 0;
+  private deviceWarning: TransientWarning | undefined;
+  private readonly seenDeviceWarnings = new Set<string>();
   private generation = 0;
   private readonly now: () => number;
 
@@ -151,6 +157,9 @@ export class VoiceRuntime {
       }),
     ];
 
+    this.deviceWarning = undefined;
+    this.seenDeviceWarnings.clear();
+
     this.appState = {
       session: initialSessionState(),
       ledger: initialLedgerState(),
@@ -175,6 +184,8 @@ export class VoiceRuntime {
 
   async stop(): Promise<void> {
     this.generation += 1;
+    this.deviceWarning = undefined;
+    this.seenDeviceWarnings.clear();
     this.stopTickLoop();
     this.dispatchSession({ tag: 'stop_requested' });
     this.dispatchLedger({ tag: 'session_stopped' });
@@ -223,6 +234,10 @@ export class VoiceRuntime {
 
     if (nextLevels !== prevLevels) {
       this.appState = { ...this.appState, levels: nextLevels };
+    }
+
+    if (this.deviceWarning && nowMs >= this.deviceWarning.expiresAtMs) {
+      this.deviceWarning = undefined;
     }
 
     this.dispatchLedger({ tag: 'tick' }, nowMs);
@@ -419,10 +434,17 @@ export class VoiceRuntime {
             }),
             host.onDeviceWarning(warning => {
               if (gen !== this.generation) return;
-              this.deps.ui.onNotify(
-                `Audio input (${warning.input}) and output (${warning.output}) use separate clocks; echo cancellation may degrade.`,
-                'warning',
-              );
+              const key = `${warning.reason}\0${warning.input}\0${warning.output}`;
+
+              if (this.seenDeviceWarnings.has(key)) return;
+              this.seenDeviceWarnings.add(key);
+
+              const nowMs = this.now();
+              this.deviceWarning = {
+                message: formatDeviceWarning(warning),
+                expiresAtMs: nowMs + DEVICE_WARNING_TTL_MS,
+              };
+              this.emitUi(nowMs);
             }),
             host.onError(message => {
               if (gen === this.generation) this.dispatchSession({ tag: 'fatal_error', message });
@@ -562,16 +584,18 @@ export class VoiceRuntime {
   }
 
   private emitUi(nowMs = this.now()): void {
+    const viewOptions: ViewModelOptions = {
+      nowMs,
+      muteHint: this.deps.muteHint?.() ?? null,
+      animations: this.deps.animations ?? process.env.PI_VOICE_REDUCED_MOTION !== '1',
+    };
+
     const strip = projectVoiceStrip(
       this.appState.session,
       this.appState.ledger,
       this.appState.captions,
       this.appState.levels,
-      {
-        nowMs,
-        muteHint: this.deps.muteHint?.() ?? null,
-        animations: this.deps.animations ?? process.env.PI_VOICE_REDUCED_MOTION !== '1',
-      },
+      this.deviceWarning ? { ...viewOptions, deviceWarning: this.deviceWarning } : viewOptions,
     );
 
     const status = statusPresentation(this.appState.session, this.appState.ledger);

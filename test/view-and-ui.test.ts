@@ -9,11 +9,13 @@ import { initialSessionState, reduceSession } from '../src/core/session.ts';
 import { initialLedgerState, reduceLedger } from '../src/core/task-ledger.ts';
 import {
   BRAILLE_QUIET_GLYPH,
+  DEVICE_WARNING_TTL_MS,
   DUPLEX_BRIDGE_ACTIVE,
   DUPLEX_BRIDGE_IDLE,
   brailleWaveformGlyph,
   buildBrailleWaveform,
   emptyAudioLevels,
+  formatDeviceWarning,
   isDuplexOverlap,
   projectVoiceStrip,
   quantizeWaveformLevel,
@@ -105,6 +107,134 @@ test('voice strip renders 2-line captions, task step pill, and live cost safely 
   assert.equal(/[▁▂▃▄▅▆▇█]/.test(wide[1] ?? ''), false);
   assert.match(wide[2] ?? '', /You: Can you run vitest now\?/);
   assert.match(wide[3] ?? '', /Voice: Running vitest now, hang on\./);
+});
+
+test('captions omit repeated speaker labels on consecutive and wrapped lines, keep label after scroll, and never overflow 10..120', () => {
+  let session = reduceSession(initialSessionState(), { tag: 'start_requested', mode: 'duplex' }, 1_000).state;
+  session = reduceSession(session, { tag: 'host_ready' }, 1_050).state;
+  session = reduceSession(session, { tag: 'interaction_created', interactionId: 'ix_1' }, 1_100).state;
+
+  const opts = { nowMs: 2_000, muteHint: 'alt+m', animations: true };
+
+  // 1) Consecutive same-speaker user rows (long utterance split >13 words): label only on row 1, indent matches "You: ".
+  let userSplit = reduceCaptions(initialCaptionState(), { tag: 'transcript_start', transcriptId: 'u1', source: 'user' }, 1_200);
+  userSplit = reduceCaptions(userSplit, {
+    tag: 'transcript_delta',
+    transcriptId: 'u1',
+    text: 'one two three four five six seven eight nine ten eleven twelve thirteen fourteen',
+    interim: false,
+  }, 1_300);
+  userSplit = reduceCaptions(userSplit, {
+    tag: 'transcript_delta',
+    transcriptId: 'u1',
+    text: ' fifteen sixteen seventeen',
+    interim: false,
+  }, 1_400);
+
+  const userSplitView = projectVoiceStrip(session, initialLedgerState(), userSplit, emptyAudioLevels(), opts);
+  assert.ok(userSplitView);
+  assert.equal(userSplitView.captions.length, 2);
+
+  const userSplitWide = renderVoiceStrip(userSplitView, 100, 2_000, ansiTheme).map(stripTerminalSequences);
+  assert.equal(userSplitWide.length, 4);
+  assert.equal(userSplitWide[2], '   You: one two three four five six seven eight nine ten eleven twelve thirteen fourteen');
+  assert.equal(userSplitWide[3], '        fifteen sixteen seventeen');
+  assert.equal((userSplitWide[3] ?? '').includes('You:'), false);
+
+  // 2) Three consecutive model rows: row 1 scrolls off top of 2-line window; top visible row (row 2) STILL shows "Voice: ",
+  //    and continuation row (row 3) indents under text without repeating "Voice: ".
+  let modelScrolled = reduceCaptions(initialCaptionState(), { tag: 'transcript_start', transcriptId: 'm1', source: 'model' }, 1_200);
+  modelScrolled = reduceCaptions(modelScrolled, { tag: 'transcript_delta', transcriptId: 'm1', text: 'First scrolled line.', interim: false }, 1_300);
+  modelScrolled = reduceCaptions(modelScrolled, { tag: 'transcript_delta', transcriptId: 'm1', text: 'Second visible line.', interim: false }, 2_500);
+  modelScrolled = reduceCaptions(modelScrolled, { tag: 'transcript_delta', transcriptId: 'm1', text: 'Third continuation line.', interim: false }, 3_800);
+
+  const scrolledView = projectVoiceStrip(session, initialLedgerState(), modelScrolled, emptyAudioLevels(), opts);
+  assert.ok(scrolledView);
+  const scrolledWide = renderVoiceStrip(scrolledView, 80, 2_000, ansiTheme).map(stripTerminalSequences);
+  assert.equal(scrolledWide.length, 4);
+  assert.equal(scrolledWide[2], '   Voice: Second visible line.');
+  assert.equal(scrolledWide[3], '          Third continuation line.');
+  assert.equal((scrolledWide[3] ?? '').includes('Voice:'), false);
+
+  // 3) Speaker switch (model -> user) displays the new speaker label.
+  let switched = reduceCaptions(initialCaptionState(), { tag: 'transcript_start', transcriptId: 'm2', source: 'model' }, 1_200);
+  switched = reduceCaptions(switched, { tag: 'transcript_delta', transcriptId: 'm2', text: 'All tests passed.', interim: false }, 1_300);
+  switched = reduceCaptions(switched, { tag: 'transcript_start', transcriptId: 'u2', source: 'user' }, 1_400);
+  switched = reduceCaptions(switched, { tag: 'transcript_delta', transcriptId: 'u2', text: 'Great, ship it.', interim: false }, 1_500);
+
+  const switchedView = projectVoiceStrip(session, initialLedgerState(), switched, emptyAudioLevels(), opts);
+  assert.ok(switchedView);
+  const switchedWide = renderVoiceStrip(switchedView, 80, 2_000, ansiTheme).map(stripTerminalSequences);
+  assert.equal(switchedWide[2], '   Voice: All tests passed.');
+  assert.equal(switchedWide[3], '   You: Great, ship it.');
+
+  // 4) Single long caption line wraps cleanly across 2 lines with label ONLY on line 1 and aligned continuation indent.
+  let singleLong = reduceCaptions(initialCaptionState(), { tag: 'transcript_start', transcriptId: 'm3', source: 'model' }, 1_200);
+  singleLong = reduceCaptions(singleLong, {
+    tag: 'transcript_delta',
+    transcriptId: 'm3',
+    text: 'I checked the auth test suite and found three failing assertions in refresh.test.ts today.',
+    interim: false,
+  }, 1_300);
+
+  const singleLongView = projectVoiceStrip(session, initialLedgerState(), singleLong, emptyAudioLevels(), opts);
+  assert.ok(singleLongView);
+  const wrappedAt44 = renderVoiceStrip(singleLongView, 44, 2_000, ansiTheme).map(stripTerminalSequences);
+  assert.equal(wrappedAt44.length, 4);
+  assert.ok((wrappedAt44[2] ?? '').startsWith('   Voice: '));
+  assert.ok((wrappedAt44[3] ?? '').startsWith('          '));
+  assert.equal((wrappedAt44[3] ?? '').includes('Voice:'), false);
+
+  // 5) Zero overflow across every width 10..120 for consecutive, scrolled, switched, and wrapped captions.
+  for (let width = 10; width <= 120; width += 1) {
+    assertLinesFit(renderVoiceStrip(userSplitView, width, 2_000, ansiTheme), width, 'captions-user-split');
+    assertLinesFit(renderVoiceStrip(scrolledView, width, 2_000, ansiTheme), width, 'captions-model-scrolled');
+    assertLinesFit(renderVoiceStrip(switchedView, width, 2_000, ansiTheme), width, 'captions-switched');
+    assertLinesFit(renderVoiceStrip(singleLongView, width, 2_000, ansiTheme), width, 'captions-single-wrapped');
+  }
+});
+
+test('transient device warning renders in voice strip before TTL, expires cleanly at TTL, and never overflows 10..120', () => {
+  let session = reduceSession(initialSessionState(), { tag: 'start_requested', mode: 'duplex' }, 1_000).state;
+  session = reduceSession(session, { tag: 'host_ready' }, 1_050).state;
+  session = reduceSession(session, { tag: 'interaction_created', interactionId: 'ix_1' }, 1_100).state;
+
+  const warning = {
+    message: formatDeviceWarning({ reason: 'separate_clock_domains', input: 'MacBook Pro Microphone', output: 'AirPods Pro' }),
+    expiresAtMs: 1_050 + DEVICE_WARNING_TTL_MS,
+  };
+
+  // Active before TTL expiry.
+  const activeView = projectVoiceStrip(session, initialLedgerState(), initialCaptionState(), emptyAudioLevels(), {
+    nowMs: 1_050 + DEVICE_WARNING_TTL_MS - 1,
+    muteHint: 'alt+m',
+    animations: true,
+    deviceWarning: warning,
+  });
+
+  assert.ok(activeView);
+  assert.equal(activeView.warning, warning.message);
+
+  const styled = renderVoiceStrip(activeView, 100, 6_049, ansiTheme);
+  assert.equal(styled.length, 3);
+  assert.ok((styled[2] ?? '').includes(`${ESC}[33m`));
+  assert.match(stripTerminalSequences(styled[2] ?? ''), /⚠ Separate audio clocks \(MacBook Pro Microphone → AirPods Pro\)/);
+
+  for (let width = 10; width <= 120; width += 1) {
+    assertLinesFit(renderVoiceStrip(activeView, width, 6_049, ansiTheme), width, 'strip-transient-warning');
+  }
+
+  // Expired at/after TTL -> completely removed from view and rendered strip.
+  const expiredView = projectVoiceStrip(session, initialLedgerState(), initialCaptionState(), emptyAudioLevels(), {
+    nowMs: 1_050 + DEVICE_WARNING_TTL_MS,
+    muteHint: 'alt+m',
+    animations: true,
+    deviceWarning: warning,
+  });
+
+  assert.ok(expiredView);
+  assert.equal(expiredView.warning, undefined);
+  assert.equal(renderVoiceStrip(expiredView, 100, 6_050, ansiTheme).length, 2);
 });
 
 test('braille waveform encodes 2 samples per cell with symmetric levels and asymmetric columns', () => {

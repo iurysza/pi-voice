@@ -1,4 +1,5 @@
 import { sliceByColumn, stripTerminalSequences, truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
+import type { CaptionSource } from '../../core/captions.ts';
 import {
   DUPLEX_BRIDGE_ACTIVE,
   DUPLEX_BRIDGE_IDLE,
@@ -58,6 +59,43 @@ function clipText(plain: string, maxWidth: number): string {
   if (maxWidth === 1) return '…';
 
   return `${sliceByColumn(plain, 0, maxWidth - 1, true).trimEnd()}…`;
+}
+
+function wrapTwoLines(plain: string, maxWidth: number): string[] {
+  if (maxWidth <= 0 || !plain) return [];
+
+  if (visibleWidth(plain) <= maxWidth) return [plain];
+
+  const headRaw = sliceByColumn(plain, 0, maxWidth, true);
+
+  if (!headRaw) return [clipText(plain, maxWidth)];
+
+  const afterHead = plain.slice(headRaw.length);
+  let firstLine: string;
+  let rest: string;
+
+  if (!afterHead || /^\s/.test(afterHead)) {
+    firstLine = headRaw.trimEnd();
+    rest = afterHead.trimStart();
+  } else {
+    const lastSpace = headRaw.lastIndexOf(' ');
+
+    if (lastSpace > 0) {
+      firstLine = headRaw.slice(0, lastSpace).trimEnd();
+      rest = plain.slice(lastSpace + 1).trimStart();
+    } else {
+      firstLine = headRaw;
+      rest = afterHead;
+    }
+  }
+
+  if (!firstLine) return [clipText(plain, maxWidth)];
+
+  if (!rest) return [firstLine];
+
+  const secondLine = clipText(rest, maxWidth);
+
+  return secondLine ? [firstLine, secondLine] : [firstLine];
 }
 
 function spinnerFrame(model: VoiceStripView, nowMs: number): string {
@@ -266,18 +304,43 @@ export function renderVoiceStrip(model: VoiceStripView, width: number, nowMs: nu
 
   const lines = [truncateToWidth(row1, width, '…'), truncateToWidth(row2, width, '…')];
 
-  for (const caption of model.captions.slice(0, 2)) {
-    const cleanText = inlineText(caption.text);
+  if (model.warning) {
+    const cleanWarning = inlineText(model.warning);
+    const warningPrefix = '⚠ ';
+    const warningBudget = Math.max(0, width - 3 - visibleWidth(warningPrefix));
 
-    if (!cleanText) continue;
+    if (cleanWarning && warningBudget > 0) {
+      const clipped = clipText(cleanWarning, warningBudget);
+      lines.push(truncateToWidth(`   ${theme.fg(YELLOW, `${warningPrefix}${clipped}`)}`, width, '…'));
+    }
+  }
+
+  const cleanedCaptions = model.captions
+    .slice(0, 2)
+    .map(caption => ({ source: caption.source, text: inlineText(caption.text), interim: caption.interim }))
+    .filter(caption => caption.text.length > 0);
+
+  let previousSource: CaptionSource | undefined;
+
+  for (const caption of cleanedCaptions) {
     const prefix = caption.source === 'user' ? 'You: ' : 'Voice: ';
     const prefixColor = caption.source === 'user' ? CYAN : GREEN;
-    const textBudget = Math.max(0, width - 3 - visibleWidth(prefix));
+    const prefixWidth = visibleWidth(prefix);
+    const textBudget = Math.max(0, width - 3 - prefixWidth);
 
     if (textBudget <= 0) continue;
-    const clipped = clipText(cleanText, textBudget);
-    const styledText = caption.interim ? theme.fg(GREY, clipped) : clipped;
-    lines.push(truncateToWidth(`   ${theme.fg(prefixColor, prefix)}${styledText}`, width, '…'));
+
+    const segments = cleanedCaptions.length === 1
+      ? wrapTwoLines(caption.text, textBudget)
+      : [clipText(caption.text, textBudget)];
+
+    for (const segment of segments) {
+      const isContinuation = previousSource === caption.source;
+      const renderedPrefix = isContinuation ? ' '.repeat(prefixWidth) : theme.fg(prefixColor, prefix);
+      const styledText = caption.interim ? theme.fg(GREY, segment) : segment;
+      lines.push(truncateToWidth(`   ${renderedPrefix}${styledText}`, width, '…'));
+      previousSource = caption.source;
+    }
   }
 
   return lines;

@@ -9,12 +9,15 @@ import { Redacted } from 'effect';
 import voiceExtension from '../extensions/voice.ts';
 import { CAPTURE_FRAME_BYTES } from '../src/core/live-interactions.ts';
 import { DELEGATION_CUSTOM_TYPE } from '../src/core/prompt.ts';
+import { DEVICE_WARNING_TTL_MS, type VoiceStripView } from '../src/core/view-model.ts';
 import {
   createFakeAudioHost,
   resolveHostBinaryPath,
   startAudioHost,
   type DeviceWarning,
 } from '../src/shell/audio-client.ts';
+import { VoiceRuntime } from '../src/shell/runtime.ts';
+import { DEFAULT_SETTINGS } from '../src/shell/settings.ts';
 import { createFakeLiveSessionPort } from '../src/shell/ws-client.ts';
 import { runScriptedCustom } from './overlay-driver.ts';
 
@@ -334,4 +337,75 @@ test('/voice menu 1-key Start Duplex and live Switch to Live / Duplex preserves 
   assert.match(JSON.stringify(duplexAgain.input), /All 12 auth tests passed/);
 
   await commands.get('voice')!.handler('stop', ctx);
+});
+
+test('separate-clock device_warning shows once in strip, auto-expires after 5s, deduplicates across reconnects, and never pins chat warnings', async () => {
+  const fakeHost = createFakeAudioHost();
+  const fakeWs = createFakeLiveSessionPort();
+  let fakeNow = 10_000;
+  let latestStrip: VoiceStripView | undefined;
+  const notices: Array<{ message: string; level: string }> = [];
+
+  const runtime = new VoiceRuntime({
+    piBridge: {
+      startTurn() {},
+      steerTurn() {},
+      abortTurn() {},
+      resetTracking() {},
+      dispose() {},
+    },
+    ui: {
+      onUpdate: ({ strip }) => {
+        latestStrip = strip;
+      },
+      onNotify: (message, level) => {
+        notices.push({ message, level });
+      },
+    },
+    startAudioHost: async () => fakeHost,
+    createWsClient: () => fakeWs,
+    now: () => fakeNow,
+  });
+
+  const ctx = {
+    sessionManager: { getBranch: () => [] },
+  } as unknown as Parameters<VoiceRuntime['start']>[0]['ctx'];
+
+  await runtime.start({
+    ctx,
+    settings: DEFAULT_SETTINGS,
+    apiKey: Redacted.make('test-key'),
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  fakeWs.emitEvent({ tag: 'created', interactionId: 'ix_warn_1' });
+
+  // First separate-clock warning appears transiently in the strip, never via permanent chat notify.
+  fakeHost.emitDeviceWarning({ reason: 'separate_clock_domains', input: 'Mac Mic', output: 'AirPods' });
+  assert.equal(notices.length, 0);
+  assert.match(latestStrip?.warning ?? '', /Separate audio clocks \(Mac Mic → AirPods\)/);
+
+  // Still visible just before TTL expiry.
+  fakeNow = 10_000 + DEVICE_WARNING_TTL_MS - 100;
+  runtime.tickNow();
+  assert.match(latestStrip?.warning ?? '', /Separate audio clocks/);
+
+  // Auto-expires cleanly at TTL.
+  fakeNow = 10_000 + DEVICE_WARNING_TTL_MS;
+  runtime.tickNow();
+  assert.equal(latestStrip?.warning, undefined);
+
+  // Repeated warning in the same session is deduplicated and does not reappear.
+  fakeHost.emitDeviceWarning({ reason: 'separate_clock_domains', input: 'Mac Mic', output: 'AirPods' });
+  assert.equal(latestStrip?.warning, undefined);
+  assert.equal(notices.length, 0);
+
+  // Reconnect leg in the same session also keeps the warning suppressed.
+  fakeWs.emitEvent({ tag: 'requires_reconnection', reason: 'drain' });
+  fakeWs.emitClose({ code: 1000 });
+  fakeWs.emitEvent({ tag: 'connected', interactionId: 'ix_warn_1' });
+  fakeHost.emitDeviceWarning({ reason: 'separate_clock_domains', input: 'Mac Mic', output: 'AirPods' });
+  assert.equal(latestStrip?.warning, undefined);
+  assert.equal(notices.length, 0);
+
+  await runtime.stop();
 });

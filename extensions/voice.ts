@@ -1,7 +1,8 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from '@earendil-works/pi-coding-agent';
 import { truncateToWidth } from '@earendil-works/pi-tui';
 import { Effect, Redacted } from 'effect';
-import { DELEGATION_CUSTOM_TYPE } from '../src/core/prompt.ts';
+import { CALL_SUMMARY_CUSTOM_TYPE, DELEGATION_CUSTOM_TYPE } from '../src/core/prompt.ts';
+import type { CallSummaryMessage } from '../src/core/call-summary.ts';
 import { capabilitiesForMode, estimateSessionUsd, type VoiceMode } from '../src/core/session.ts';
 import {
   FOOTER_STATUS_KEY,
@@ -25,7 +26,7 @@ import {
   saveVoiceMode,
   type VoiceSettings,
 } from '../src/shell/settings.ts';
-import { renderDelegation, sanitizeInline } from '../src/shell/ui/delegation-renderer.ts';
+import { renderCallSummary, renderDelegation, sanitizeInline } from '../src/shell/ui/delegation-renderer.ts';
 import { subscribeVoiceMenu } from '../src/shell/ui/menu-contribution.ts';
 import { showVoiceMenu } from '../src/shell/ui/voice-menu.ts';
 import { showVoiceSettings } from '../src/shell/ui/voice-settings-panel.ts';
@@ -58,6 +59,7 @@ function statusLineWidget(presentation: StatusPresentation) {
 
 export default function voiceExtension(pi: ExtensionAPI, deps: VoiceExtensionDeps = {}) {
   pi.registerMessageRenderer(DELEGATION_CUSTOM_TYPE, renderDelegation);
+  pi.registerMessageRenderer(CALL_SUMMARY_CUSTOM_TYPE, renderCallSummary);
 
   let currentCtx: ExtensionContext | undefined;
   let stopMenu: (() => void) | undefined;
@@ -127,6 +129,7 @@ export default function voiceExtension(pi: ExtensionAPI, deps: VoiceExtensionDep
     muteHint: () => string | null;
     logDir?: string;
     onSessionLogStart: (info: SessionLogStartInfo) => void;
+    onCallSummary: (summary: CallSummaryMessage) => void;
   } = {
     piBridge,
     ui: {
@@ -146,6 +149,15 @@ export default function voiceExtension(pi: ExtensionAPI, deps: VoiceExtensionDep
       } catch {
         // Never disrupt a voice session if Pi session entry persistence fails.
       }
+    },
+    onCallSummary: summary => {
+      // triggerTurn: false so hanging up never starts an agent turn; the next user turn carries the call as context.
+      pi.sendMessage({
+        customType: CALL_SUMMARY_CUSTOM_TYPE,
+        content: summary.content,
+        display: true,
+        details: summary.details,
+      }, { triggerTurn: false });
     },
   };
 

@@ -1,5 +1,7 @@
 export const DELEGATION_CUSTOM_TYPE = 'pi-voice.delegation';
 
+export const CALL_SUMMARY_CUSTOM_TYPE = 'pi-voice.call-summary';
+
 export const CARRYOVER_TURNS = 3;
 
 export const CARRYOVER_MESSAGE_CHARS = 1000;
@@ -249,6 +251,9 @@ export function extractEntryMessage(entry: unknown, skipAssistant = false): Carr
       return text ? { role: 'assistant', text } : undefined;
     }
 
+    // Call summaries (CALL_SUMMARY_CUSTOM_TYPE) are deliberately skipped, like every other non-delegation custom
+    // message: the voice agent already spoke those turns, and re-feeding a ~3k-token transcript would duplicate
+    // the previous call inside the next call's bounded carryover.
     if (msg.role === 'custom' && msg.customType === DELEGATION_CUSTOM_TYPE) {
       const text = cleanCarryoverText(contentText(msg.content));
 

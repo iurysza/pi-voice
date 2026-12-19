@@ -171,9 +171,16 @@ export interface VoiceSessionLogger {
   readonly recordTranscriptDelta: (transcriptId: string, text: string, interim: boolean) => void;
   readonly recordTranscriptStop: (transcriptId: string, nowMs?: number) => void;
   readonly flushTranscripts: (filterSource?: 'user' | 'model', nowMs?: number) => void;
+  /** Finalized transcript turns flushed by THIS logger (one logger per call), oldest first. */
+  readonly transcriptTurns: () => readonly VoiceTranscriptTurn[];
   readonly flush: () => Promise<void>;
   readonly flushSync: () => void;
   readonly close: () => Promise<void>;
+}
+
+export interface VoiceTranscriptTurn {
+  readonly source: 'user' | 'model';
+  readonly text: string;
 }
 
 interface PendingTranscript {
@@ -377,6 +384,7 @@ export function createVoiceSessionLogger(options: CreateSessionLoggerOptions = {
 
   const resolved = resolveSessionLogPath(resolveOptions);
   const openTranscripts = new Map<string, PendingTranscript>();
+  const flushedTurns: VoiceTranscriptTurn[] = [];
   const pendingLines: string[] = [];
 
   let currentInteractionId: string | undefined;
@@ -607,6 +615,9 @@ export function createVoiceSessionLogger(options: CreateSessionLoggerOptions = {
 
     if (!text) return;
 
+    // Collected even when file writes are disabled so the call summary survives log I/O failures.
+    if (!closed) flushedTurns.push({ source: entry.source, text: scrubSensitiveText(text) });
+
     log({
       event: 'transcript',
       transcriptId,
@@ -662,6 +673,7 @@ export function createVoiceSessionLogger(options: CreateSessionLoggerOptions = {
         flushOne(transcriptId, entry, nowMs);
       }
     },
+    transcriptTurns: () => flushedTurns.slice(),
     flush,
     flushSync,
     close,

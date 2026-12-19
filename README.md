@@ -84,7 +84,7 @@ Legacy v1 keys (`provider`, `halfDuplex`, `vadThreshold`, `audioHost`, etc.) are
 
 Each voice run appends structured JSONL events (session start/end, finalized user and model transcripts, tool calls and results, Pi delegation steps, reconnects, device warnings, and usage) to `~/.local/state/pi-voice/sessions/<piSessionId>.jsonl` (or `ephemeral-<timestamp>-<id>.jsonl` when no Pi session ID exists; override the directory with `PI_VOICE_LOG_DIR`).
 
-Starting voice also appends a `pi-voice.session` custom entry to the Pi session JSONL pointing back to the voice log path without adding anything to LLM context. Run `/voice log` or `/voice status` to view the active log path. API keys, auth headers, and raw audio payloads are never written to the log.
+Starting voice also appends a `pi-voice.session` custom entry to the Pi session JSONL pointing back to the voice log path without adding anything to LLM context. When a call ends (hang-up, idle timeout, or disconnect) and anything was said, Pi Voice adds one `pi-voice.call-summary` message to the Pi session: the call's `[User]` / `[Voice]` transcript (newest 12,000 chars, with a pointer to the log for earlier turns) plus the log path. It renders as a collapsible card (`Ctrl+O` shows the transcript), does not start an agent turn, and gives your next typed request the call as context. Run `/voice log` or `/voice status` to view the active log path. API keys, auth headers, and raw audio payloads are never written to the log.
 
 ## Development
 

@@ -62,6 +62,7 @@ flowchart TB
 | Realtime protocol | OpenAI event shapes (`src/protocol.ts`), Gemini Live messages and the 24→16 kHz downsampler (`src/gemini.ts`), tool registration, audio and result messages. Both decode to the same `Inbound` events. | Network I/O |
 | Provider selection | `src/providers.ts` and `resolveSession` in `src/settings.ts`: provider, model, voice and endpoint per session, with cross-provider fallbacks | Credentials (read from env at start) |
 | Delegation boundary | Visible request wrapper and safe result filter | Coding work |
+| Call summary | `src/core/call-summary.ts`: on call end, the runtime turns that call's flushed transcript into one `pi-voice.call-summary` message (`[User]`/`[Voice]` lines, newest 12k chars, JSONL log path), sent with `triggerTurn: false` and rendered by `renderCallSummary`. Zero-turn calls inject nothing. Carryover skips these messages. | Starting agent turns |
 | Settings and prompt | Defaults, validation, persistence, live-model instructions, bounded session carryover (`src/context-carryover.ts`) | API credentials |
 
 `VoiceLoop` depends on the `Media`, `Transport`, and `Host` interfaces. Fake implementations use those same ports in deterministic tests.

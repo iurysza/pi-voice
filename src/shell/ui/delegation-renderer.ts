@@ -1,6 +1,8 @@
+import { homedir } from 'node:os';
 import type { MessageRenderer } from '@earendil-works/pi-coding-agent';
 import { sliceByColumn, stripTerminalSequences, visibleWidth, wrapTextWithAnsi } from '@earendil-works/pi-tui';
 import { Option, Schema } from 'effect';
+import { formatDuration } from '../../core/view-model.ts';
 
 const TITLE = 'pi-voice';
 
@@ -251,6 +253,78 @@ export function renderDelegation(
       if (!expanded) return header;
 
       return [...header, ...paintBody(theme, accentRole, [{ text: request, role: 'text' }], width, background)];
+    },
+    invalidate() {},
+  };
+}
+
+const CallSummaryDetails = Schema.Struct({
+  logPath: Schema.optionalKey(Schema.String),
+  model: Schema.optionalKey(Schema.String),
+  durationSeconds: Schema.optionalKey(Schema.Number),
+  turnCount: Schema.optionalKey(Schema.Number),
+  transcript: Schema.optionalKey(Schema.String),
+});
+
+/** Replace the home directory prefix with `~` for display. */
+export function shortenHomePath(path: string, home = homedir()): string {
+  if (home && (path === home || path.startsWith(`${home}/`))) return `~${path.slice(home.length)}`;
+
+  return path;
+}
+
+function transcriptFromContent(content: string): string {
+  const lines = content.split('\n').filter(line => /^\[(User|Voice|Transcript truncated)/.test(line));
+
+  return lines.join('\n');
+}
+
+export function renderCallSummary(
+  message: Parameters<MessageRenderer>[0],
+  { expanded }: Parameters<MessageRenderer>[1],
+  theme: ThemeColors,
+) {
+  const rawContent = typeof message.content === 'string' ? message.content : JSON.stringify(message.content, null, 2);
+  const details = Schema.decodeUnknownOption(CallSummaryDetails)(message.details);
+  const value = Option.isSome(details) ? details.value : {};
+  const logPath = value.logPath?.trim() ?? '';
+  const model = value.model?.trim() ?? '';
+  const transcript = value.transcript ?? transcriptFromContent(rawContent);
+  const turnCount = value.turnCount ?? transcript.split('\n').filter(line => /^\[(User|Voice)\]/.test(line)).length;
+
+  const previewParts = [
+    'Call ended',
+    value.durationSeconds !== undefined ? formatDuration(value.durationSeconds) : undefined,
+    `${turnCount} turn${turnCount === 1 ? '' : 's'}`,
+    logPath ? shortenHomePath(logPath) : undefined,
+  ].filter((part): part is string => Boolean(part));
+
+  const preview = sanitizeInline(previewParts.join(' · '));
+  const background = (text: string) => theme.bg('toolSuccessBg', text);
+
+  return {
+    render(width: number): string[] {
+      if (width <= 0) return [];
+
+      const header = paintHeader(
+        theme,
+        'accent',
+        '\u{F036C}',
+        preview,
+        width,
+        1,
+        model ? { text: model, role: 'dim' } : undefined,
+        background,
+      );
+
+      if (!expanded) return header;
+
+      const segments: BodySegment[] = [];
+
+      if (logPath) segments.push({ text: `Log: ${logPath}`, role: 'muted' });
+      segments.push({ text: transcript, role: 'text' });
+
+      return [...header, ...paintBody(theme, 'accent', segments, width, background)];
     },
     invalidate() {},
   };

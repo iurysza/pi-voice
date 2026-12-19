@@ -1,5 +1,6 @@
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Redacted } from 'effect';
+import { buildCallSummary, type CallSummaryMessage } from '../core/call-summary.ts';
 import { initialCaptionState, reduceCaptions, type CaptionState } from '../core/captions.ts';
 import type { WireEvent } from '../core/live-interactions.ts';
 import {
@@ -96,6 +97,8 @@ export interface VoiceRuntimeDeps {
   readonly dynamicToolScoping?: boolean;
   readonly logDir?: string;
   readonly onSessionLogStart?: (info: SessionLogStartInfo) => void;
+  /** Called once per finished call with at least one transcript turn; injects the call into the Pi session. */
+  readonly onCallSummary?: (summary: CallSummaryMessage) => void;
 }
 
 export interface StartSessionOptions {
@@ -659,6 +662,35 @@ export class VoiceRuntime {
         };
 
     this.logger?.log(endPayload, nowMs);
+    this.emitCallSummary(prevSession, nextSession.reason, durationSeconds);
+  }
+
+  private emitCallSummary(
+    prevSession: Extract<SessionState, { readonly tag: 'connecting' | 'live' }>,
+    reason: Extract<SessionState, { readonly tag: 'stopping' }>['reason'],
+    durationSeconds: number,
+  ): void {
+    const logger = this.logger;
+
+    if (!logger || !this.deps.onCallSummary) return;
+
+    // One logger per call, so these are only this call's turns even when the JSONL file holds earlier calls.
+    const summary = buildCallSummary({
+      turns: logger.transcriptTurns(),
+      logPath: logger.logPath,
+      model: prevSession.caps.model,
+      mode: prevSession.caps.mode,
+      durationSeconds,
+      reason,
+    });
+
+    if (!summary) return;
+
+    try {
+      this.deps.onCallSummary(summary);
+    } catch {
+      // Never let session-thread injection break voice teardown.
+    }
   }
 
   private dispatchLedger(event: LedgerEvent, nowMs = this.now()): void {

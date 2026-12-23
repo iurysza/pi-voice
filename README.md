@@ -32,26 +32,15 @@ You need:
 
 On Linux, you also need `pkg-config` and the ALSA development headers (`libasound2-dev` on Debian and Ubuntu). Linux support is experimental.
 
-**1. Clone and build**
+**1. Install**
 
 ```sh
-git clone https://github.com/iurysza/pi-voice.git
-cd pi-voice
-npm install
-npm run build:host
+pi install https://github.com/iurysza/pi-voice
 ```
 
-`npm install` compiles the extension. `npm run build:host` makes sure the audio host exists at `host/target/release/pi-voice-host`. If it reports that `cargo` is missing, install Rust and run it again.
+Pi clones the repository, installs its dependencies, and compiles the audio host. The first build can take a few minutes. If `cargo` is missing, the install still succeeds but calls cannot start: install Rust, then run `pi remove` and `pi install` with the same URL.
 
-**2. Add it to Pi**
-
-```sh
-pi install "$PWD"
-```
-
-Pi loads the extension from this folder, so keep the clone. Installing straight from the Git URL does not work yet, because Pi skips the development dependencies needed for the build.
-
-**3. Start talking**
+**2. Start talking**
 
 ```sh
 export GEMINI_API_KEY="your-key"
@@ -134,8 +123,10 @@ Use `/voice settings`, or edit `~/.config/pi-voice/settings.json`. The file only
 | `showStrip` | `true` | Show captions, levels, task, and cost |
 | `showStatusLine` | `true` | Show a one-line status when the strip is off |
 | `model` | `""` | Override the model for the chosen mode |
+| `inputDevice` | `""` | Microphone name; empty uses the system default |
+| `outputDevice` | `""` | Speaker name; empty uses the system default |
 
-Audio uses your system's default input and output devices. The settings menu can save `inputDevice` and `outputDevice`, but the audio host does not use them yet. Change devices in your system settings, then restart the call.
+Audio uses your system's default input and output devices unless you set `inputDevice` or `outputDevice`. Use the full device name as your system shows it; case does not matter. If a device is not found, Pi Voice shows a warning and uses the system default. Changes apply to the next call.
 
 The API key comes only from `GEMINI_API_KEY` or `GOOGLE_API_KEY`. Do not put it in the settings file. Pi Voice converts supported v1 settings when it loads them and removes retired keys when you save.
 
@@ -157,16 +148,26 @@ After a call with any speech, the transcript card holds up to 12,000 characters 
 
 | Problem | Try this |
 | --- | --- |
-| `Rust audio host missing` | Install Rust, then run `npm run build:host` in the clone |
+| `Rust audio host missing` | Install Rust, then reinstall the package, or run `npm run build:host` in your clone |
 | `Gemini voice needs GEMINI_API_KEY` | Export the key in the shell that starts Pi |
 | `Gemini rejected GEMINI_API_KEY` | Check the key and its Live API access |
 | The voice hears itself | Use headphones, or use one device for both microphone and speakers |
-| No microphone input | Check your terminal's microphone permission and the system input device |
+| No microphone input | Check your terminal's microphone permission and the selected input device |
 
 ## Development
 
+To work on Pi Voice, install it from a clone. Pi loads the TypeScript source from that folder, so keep the clone and restart Pi to pick up changes.
+
 ```sh
-npm ci --ignore-scripts --no-audit --no-fund
+git clone https://github.com/iurysza/pi-voice.git
+cd pi-voice
+npm install
+pi install "$PWD"
+```
+
+`npm install` also builds the audio host. Before you open a pull request, run:
+
+```sh
 npm run quality
 cargo test --manifest-path host/Cargo.toml
 ```

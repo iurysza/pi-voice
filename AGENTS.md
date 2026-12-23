@@ -40,7 +40,7 @@ Requires **Node >= 22.19.0** (see [`.nvmrc`](./.nvmrc)).
 npm ci                 # or: npm install
 npm run lint           # oxlint
 npm run typecheck      # tsc --noEmit
-npm run build          # tsc + Rust audio host; `prepare` also runs build
+npm run build          # tsc + Rust audio host; `prepare` does the same, skipping tsc if absent
 npm run build:host     # Rust audio host only (skipped without cargo)
 npm test               # node --test on dist/test (build first)
 npm run test:all       # typecheck && build && test

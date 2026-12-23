@@ -161,7 +161,8 @@ The runtime closes open transcripts, logs `session_end`, and adds one `pi-voice.
 
 - Capture is mono 16-bit PCM at 16 kHz in 40 ms frames of 1,280 bytes. Playback is 24 kHz.
 - The Rust host is required. There is no fallback audio backend.
-- The host opens the system default devices. The saved `inputDevice` and `outputDevice` values do not reach it yet.
+- The host opens the saved `inputDevice` and `outputDevice`, or the system defaults when they are empty or not found.
+- Pi loads `extensions/voice.ts` directly. `dist/` exists only for type-checked builds and tests, because `pi install` from Git omits TypeScript.
 - Separate input and output devices can drift apart and weaken echo cancellation. The host reports this as a device warning.
 - Voice requires Pi's native TUI.
 - Gemini usage and Pi model usage are billed separately.

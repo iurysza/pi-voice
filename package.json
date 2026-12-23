@@ -23,8 +23,9 @@
     "node": ">=22.19.0"
   },
   "files": [
-    "dist/src",
-    "dist/extensions",
+    "src",
+    "extensions",
+    "scripts",
     "host/Cargo.toml",
     "host/Cargo.lock",
     "host/src",
@@ -34,7 +35,7 @@
   ],
   "pi": {
     "extensions": [
-      "./dist/extensions/voice.js"
+      "./extensions/voice.ts"
     ]
   },
   "peerDependencies": {
@@ -61,7 +62,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc && npm run build:host",
-    "prepare": "npm run build",
+    "prepare": "node scripts/prepare.mjs",
     "test": "node --import ./dist/test/hermetic-env.js --test dist/test/*.test.js",
     "lint": "oxlint",
     "test:all": "npm run typecheck && npm run build && npm test",

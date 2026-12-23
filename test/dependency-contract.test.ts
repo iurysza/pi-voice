@@ -6,7 +6,12 @@ import { Schema } from 'effect';
 
 const Versions = Schema.Record(Schema.String, Schema.String);
 
-const Manifest = Schema.Struct({ peerDependencies: Versions, devDependencies: Versions });
+const Manifest = Schema.Struct({
+  peerDependencies: Versions,
+  devDependencies: Versions,
+  files: Schema.Array(Schema.String),
+  pi: Schema.Struct({ extensions: Schema.Array(Schema.String) }),
+});
 
 const LockEntry = Schema.Struct({ version: Schema.optional(Schema.String), dependencies: Schema.optional(Versions) });
 
@@ -44,4 +49,12 @@ test('Pi resolves only Undici 8.12.4, above the alert fixed version 8.12.2', () 
   // An exact independent baseline rejects vulnerable copies, including nested ones.
   assert.deepEqual(entries.map(([location, entry]) => [location, entry.version]), [['node_modules/undici', '8.12.4']]);
   assert.equal(installedVersion('node_modules/undici'), '8.12.4');
+});
+
+test('Pi loads the TypeScript source, so a --omit=dev git install needs no dist/', () => {
+  assert.deepEqual(manifest.pi.extensions, ['./extensions/voice.ts']);
+
+  for (const entry of ['src', 'extensions', 'scripts', 'host/src']) {
+    assert.equal(manifest.files.includes(entry), true, `${entry} is packed`);
+  }
 });

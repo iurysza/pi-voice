@@ -2,7 +2,7 @@
 // Builds the Rust AEC audio host (host/ -> host/target/release/pi-voice-host).
 //
 // - PI_VOICE_SKIP_HOST=1: skip on purpose (CI without audio dev libraries).
-// - cargo missing: print a note and skip; pi-voice requires the compiled host at runtime.
+// - cargo missing or not runnable: print a note and skip; pi-voice requires the compiled host at runtime.
 // - cargo present and the build fails: always exit 1 with the cargo output.
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -28,7 +28,11 @@ if (!existsSync(manifest)) {
 const probe = spawnSync('cargo', ['--version'], { encoding: 'utf8' });
 
 if (probe.error || probe.status !== 0) {
-  console.log('[pi-voice] cargo not found; skipping the Rust audio host. Install Rust to build pi-voice-host.');
+  // A version-manager shim can exist on PATH yet fail, so show its own message.
+  const reason = probe.error ? 'cargo not found' : `cargo does not run here: ${probe.stderr.trim()}`;
+
+  console.log(`[pi-voice] ${reason}`);
+  console.log('[pi-voice] Skipping the Rust audio host. Voice calls need it: set up Rust, then build again.');
   process.exit(0);
 }
 

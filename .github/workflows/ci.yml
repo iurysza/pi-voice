@@ -24,7 +24,14 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
 
+      - name: Install ALSA headers for the Rust audio host
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Run quality gate, including Oxlint
         run: npm run quality
+      - name: Test the Rust audio host
+        run: cargo test --locked --manifest-path host/Cargo.toml
+      - name: Lint the Rust audio host
+        run: cargo clippy --locked --manifest-path host/Cargo.toml --all-targets -- -D warnings
       - run: git diff --check

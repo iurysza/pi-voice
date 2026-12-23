@@ -23,7 +23,7 @@ const manifest = Schema.decodeUnknownSync(Manifest)(JSON.parse(fs.readFileSync('
 
 const lock = Schema.decodeUnknownSync(Lock)(JSON.parse(fs.readFileSync('package-lock.json', 'utf8')));
 
-const PI_DEV_VERSION = '1.10.0';
+const PI_DEV_VERSION = '1.11.0';
 
 function installedVersion(packagePath: string): string {
   const metadata = JSON.parse(fs.readFileSync(path.join(packagePath, 'package.json'), 'utf8'));

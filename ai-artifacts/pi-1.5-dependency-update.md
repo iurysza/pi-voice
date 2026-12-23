@@ -2,10 +2,10 @@
 
 ## Current policy
 
-Pi Voice v2 supports Pi `>=1.0.0` and is tested on Pi `1.10.0`.
+Pi Voice v2 supports Pi `>=1.0.0` and is tested on Pi `1.11.0`.
 
 - The peer range for `@earendil-works/pi-ai`, `@earendil-works/pi-coding-agent`, and `@earendil-works/pi-tui` is `>=1.0.0`.
-- The matching development dependencies are pinned to `1.10.0` for repeatable builds and tests.
+- The matching development dependencies are pinned to `1.11.0` for repeatable builds and tests.
 - There is no `PI_VERSION` constant or exact-version startup guard.
 - The lockfile contains one copy of Undici, version `8.12.4`.
 

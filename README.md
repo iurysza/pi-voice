@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://github.com/iurysza/pi-voice/actions/workflows/ci.yml"><img src="https://github.com/iurysza/pi-voice/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-3b82f6" alt="MIT licence"></a>
-  <a href="https://github.com/badlogic/pi-mono"><img src="https://img.shields.io/badge/Pi-%3E%3D1.0.0%20(tested%201.10.0)-7c3aed" alt="Pi 1.0.0 or later, tested on 1.10.0"></a>
+  <a href="https://github.com/badlogic/pi-mono"><img src="https://img.shields.io/badge/Pi-%3E%3D1.0.0%20(tested%201.11.0)-7c3aed" alt="Pi 1.0.0 or later, tested on 1.11.0"></a>
   <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20(experimental)-2563eb" alt="macOS, with experimental Linux support">
 </p>
 
@@ -25,7 +25,7 @@ Pi Voice is an extension for [Pi](https://github.com/badlogic/pi-mono), the term
 
 You need:
 
-- Pi `>=1.0.0` (tested on `1.10.0`)
+- Pi `>=1.0.0` (tested on `1.11.0`)
 - Node `>=22.19.0`
 - Rust `>=1.91` with `cargo`, to build the audio host
 - A [Gemini API key](https://aistudio.google.com/apikey) with Live API access

@@ -21,6 +21,10 @@ Pi Voice is an extension for [Pi](https://github.com/badlogic/pi-mono), the term
 - **See the conversation.** Rolling captions, task status, and estimated cost sit in a strip inside Pi.
 - **Continue by typing.** When you hang up, the call transcript joins your Pi session as a collapsible card.
 
+## Demo
+
+https://github.com/user-attachments/assets/f26df998-78da-4570-969e-1e88344704f8
+
 ## Quick start
 
 You need:

@@ -103,6 +103,7 @@ export function resolveHostBinaryPath(fromUrl: string | URL = import.meta.url): 
   const binaryName = process.platform === 'win32' ? 'pi-voice-host.exe' : 'pi-voice-host';
   const startDir = dirname(fileURLToPath(fromUrl));
   let dir = startDir;
+  let packagedHost: string | undefined;
 
   for (let depth = 0; depth <= MAX_HOST_SEARCH_DEPTH; depth += 1) {
     const candidate = join(dir, 'host', 'target', 'release', binaryName);
@@ -113,6 +114,9 @@ export function resolveHostBinaryPath(fromUrl: string | URL = import.meta.url): 
       return candidate;
     }
 
+    // Not built yet: remember the package root so the missing-host error names the real path.
+    if (!packagedHost && existsSync(join(dir, 'host', 'Cargo.toml'))) packagedHost = candidate;
+
     const parent = dirname(dir);
 
     if (parent === dir) break;
@@ -120,7 +124,7 @@ export function resolveHostBinaryPath(fromUrl: string | URL = import.meta.url): 
     dir = parent;
   }
 
-  return join(startDir, '..', '..', '..', 'host', 'target', 'release', binaryName);
+  return packagedHost ?? join(startDir, '..', '..', '..', 'host', 'target', 'release', binaryName);
 }
 
 function parseDeviceListOutput(raw: string): AudioDeviceInfo | undefined {
@@ -200,9 +204,33 @@ export interface AudioHostProcessLike {
 
 export type SpawnAudioHost = (binaryPath: string, args: readonly string[]) => AudioHostProcessLike;
 
-export interface StartAudioHostOptions {
-  readonly binaryPath?: string;
+/** What a call needs from the host. An empty device name means the system default. */
+export interface AudioHostRequest {
   readonly maxPlayoutMs: number;
+  readonly inputDevice?: string;
+  readonly outputDevice?: string;
+}
+
+export function audioHostArgs(request: AudioHostRequest): string[] {
+  const args = [
+    '--control-fd', '3',
+    '--capture-rate', String(GEMINI_INPUT_RATE),
+    '--frame-ms', String(CAPTURE_FRAME_MS),
+    '--max-playout-ms', String(request.maxPlayoutMs),
+  ];
+
+  const inputDevice = request.inputDevice?.trim();
+  const outputDevice = request.outputDevice?.trim();
+
+  if (inputDevice) args.push('--input-device', inputDevice);
+
+  if (outputDevice) args.push('--output-device', outputDevice);
+
+  return args;
+}
+
+export interface StartAudioHostOptions extends AudioHostRequest {
+  readonly binaryPath?: string;
   readonly readyTimeoutMs?: number;
   readonly spawnHost?: SpawnAudioHost;
 }
@@ -220,12 +248,7 @@ export function startAudioHost(options: StartAudioHostOptions): Promise<AudioHos
   const readyTimeoutMs = options.readyTimeoutMs ?? HELPER_READY_TIMEOUT_MS;
   const maxHeldBytes = maxHeldPlaybackBytes(options.maxPlayoutMs);
 
-  const args = [
-    '--control-fd', '3',
-    '--capture-rate', String(GEMINI_INPUT_RATE),
-    '--frame-ms', String(CAPTURE_FRAME_MS),
-    '--max-playout-ms', String(options.maxPlayoutMs),
-  ];
+  const args = audioHostArgs(options);
 
   return new Promise((resolve, reject) => {
     const events = new EventEmitter();

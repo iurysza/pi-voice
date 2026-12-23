@@ -11,7 +11,7 @@ import {
   type StatusPresentation,
   type VoiceStripView,
 } from '../src/core/view-model.ts';
-import type { AudioHostPort } from '../src/shell/audio-client.ts';
+import type { AudioHostPort, AudioHostRequest } from '../src/shell/audio-client.ts';
 import { createPiBridge } from '../src/shell/pi-bridge.ts';
 import { VoiceRuntime, type SessionLogStartInfo } from '../src/shell/runtime.ts';
 import {
@@ -34,7 +34,7 @@ import { stripWidget } from '../src/shell/ui/voice-strip.ts';
 import type { CreateSocket, LiveSessionPort } from '../src/shell/ws-client.ts';
 
 export interface VoiceExtensionDeps {
-  readonly startAudioHost?: (maxPlayoutMs: number) => Promise<AudioHostPort>;
+  readonly startAudioHost?: (request: AudioHostRequest) => Promise<AudioHostPort>;
   readonly createWsClient?: (options: { readonly wsUrl: string; readonly apiKey: Redacted.Redacted<string> }) => LiveSessionPort;
   readonly createSocket?: CreateSocket;
   readonly apiKey?: Redacted.Redacted<string>;
@@ -122,7 +122,7 @@ export default function voiceExtension(pi: ExtensionAPI, deps: VoiceExtensionDep
       onUpdate: (snapshot: { readonly strip: VoiceStripView | undefined; readonly status: StatusPresentation | undefined }) => void;
       onNotify: (message: string, level: 'info' | 'warning' | 'error') => void;
     };
-    startAudioHost?: (maxPlayoutMs: number) => Promise<AudioHostPort>;
+    startAudioHost?: (request: AudioHostRequest) => Promise<AudioHostPort>;
     createWsClient?: (options: { readonly wsUrl: string; readonly apiKey: Redacted.Redacted<string> }) => LiveSessionPort;
     createSocket?: CreateSocket;
     now?: () => number;

@@ -49,7 +49,7 @@ import {
   type ViewModelOptions,
   type VoiceStripView,
 } from '../core/view-model.ts';
-import { startAudioHost, type AudioHostPort } from './audio-client.ts';
+import { startAudioHost, type AudioHostPort, type AudioHostRequest } from './audio-client.ts';
 import type { PiBridge } from './pi-bridge.ts';
 import {
   MAX_ANSWER_PREVIEW_CHARS,
@@ -88,7 +88,7 @@ export interface SessionLogStartInfo {
 export interface VoiceRuntimeDeps {
   readonly piBridge: PiBridge;
   readonly ui: RuntimeUiSink;
-  readonly startAudioHost?: (maxPlayoutMs: number) => Promise<AudioHostPort>;
+  readonly startAudioHost?: (request: AudioHostRequest) => Promise<AudioHostPort>;
   readonly createWsClient?: (options: { readonly wsUrl: string; readonly apiKey: Redacted.Redacted<string> }) => LiveSessionPort;
   readonly createSocket?: CreateSocket;
   readonly now?: () => number;
@@ -719,9 +719,11 @@ export class VoiceRuntime {
       case 'start_host': {
         const gen = this.generation;
 
-        const starter = this.deps.startAudioHost
-          ? this.deps.startAudioHost(effect.caps.playoutCeilingMs)
-          : startAudioHost({ maxPlayoutMs: effect.caps.playoutCeilingMs });
+        const starter = (this.deps.startAudioHost ?? startAudioHost)({
+          maxPlayoutMs: effect.caps.playoutCeilingMs,
+          inputDevice: this.activeSettings?.inputDevice ?? '',
+          outputDevice: this.activeSettings?.outputDevice ?? '',
+        });
 
         void starter.then(host => {
           if (gen !== this.generation) {

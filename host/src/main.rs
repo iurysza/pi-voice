@@ -54,12 +54,21 @@ enum Command {
     Run(RunConfig),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct RunConfig {
     control_fd: Option<i32>,
     capture_rate: u32,
     frame_ms: u32,
     max_playout_ms: Option<u32>,
+    /// `None` opens the system default.
+    input_device: Option<String>,
+    output_device: Option<String>,
+}
+
+/// A blank name means the system default.
+fn device_name(value: &str) -> Option<String> {
+    let name = value.trim();
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 fn parse_args(args: &[String]) -> Result<Command, String> {
@@ -75,6 +84,8 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         capture_rate: CAPTURE_RATE_24K,
         frame_ms: FRAME_MS_20,
         max_playout_ms: None,
+        input_device: None,
+        output_device: None,
     };
     let mut index = 0;
     while index < args.len() {
@@ -131,6 +142,20 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                         ));
                     }
                 }
+                index += 2;
+            }
+            "--input-device" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "missing value for --input-device".to_string())?;
+                config.input_device = device_name(value);
+                index += 2;
+            }
+            "--output-device" => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "missing value for --output-device".to_string())?;
+                config.output_device = device_name(value);
                 index += 2;
             }
             _ => return Err(format!("unknown arguments: {}", args.join(" "))),
@@ -210,11 +235,14 @@ fn apply_control_commands(commands: &[u8], muted: &AtomicBool) -> bool {
 fn run(config: RunConfig) -> ExitCode {
     let echo_cancel = std::env::var_os("PI_VOICE_HOST_NO_AEC").is_none();
     let playback_queue_ms = config.max_playout_ms.unwrap_or(DEFAULT_PLAYBACK_MS);
-    let (devices, buffers) =
-        match devices::open(|i, o| Arc::new(Buffers::with_playback_ms(i, o, playback_queue_ms))) {
-            Ok(opened) => opened,
-            Err(message) => return fail(&message),
-        };
+    let (devices, buffers) = match devices::open(
+        config.input_device.as_deref(),
+        config.output_device.as_deref(),
+        |i, o| Arc::new(Buffers::with_playback_ms(i, o, playback_queue_ms)),
+    ) {
+        Ok(opened) => opened,
+        Err(message) => return fail(&message),
+    };
     let (input_rate, output_rate) = (devices.input_rate, devices.output_rate);
     let mut processor = match Processor::with_options(
         input_rate,
@@ -245,6 +273,16 @@ fn run(config: RunConfig) -> ExitCode {
             "reason": "separate_clock_domains",
             "input": devices.input_name.as_deref().unwrap_or(""),
             "output": devices.output_name.as_deref().unwrap_or(""),
+        }));
+    }
+
+    // Sent last because Pi Voice shows only the newest warning, and this one is actionable.
+    if devices.missing_input.is_some() || devices.missing_output.is_some() {
+        event(json!({
+            "event": "device_warning",
+            "reason": "device_not_found",
+            "input": devices.missing_input.as_deref().unwrap_or(""),
+            "output": devices.missing_output.as_deref().unwrap_or(""),
         }));
     }
 
@@ -395,6 +433,7 @@ mod tests {
                 capture_rate: 24_000,
                 frame_ms: 20,
                 max_playout_ms: None,
+                ..RunConfig::default()
             }))
         );
         assert_eq!(
@@ -413,6 +452,7 @@ mod tests {
                 capture_rate: 16_000,
                 frame_ms: 40,
                 max_playout_ms: Some(250),
+                ..RunConfig::default()
             }))
         );
         assert!(parse_args(&s(&["--capture-rate", "8000"])).is_err());
@@ -420,6 +460,37 @@ mod tests {
         assert!(parse_args(&s(&["--frame-ms", "30"])).is_err());
         assert!(parse_args(&s(&["--max-playout-ms", "10"])).is_err());
         assert!(parse_args(&s(&["--control-fd", "2"])).is_err());
+    }
+
+    #[test]
+    fn parses_device_names() {
+        assert_eq!(
+            parse_args(&s(&[
+                "--input-device",
+                "Shure MV7",
+                "--output-device",
+                "  Studio Display Speakers ",
+            ])),
+            Ok(Command::Run(RunConfig {
+                capture_rate: 24_000,
+                frame_ms: 20,
+                input_device: Some("Shure MV7".into()),
+                output_device: Some("Studio Display Speakers".into()),
+                ..RunConfig::default()
+            }))
+        );
+        // Blank means the system default, and a name may look like a flag.
+        assert_eq!(
+            parse_args(&s(&["--input-device", " ", "--output-device", "--version"])),
+            Ok(Command::Run(RunConfig {
+                capture_rate: 24_000,
+                frame_ms: 20,
+                output_device: Some("--version".into()),
+                ..RunConfig::default()
+            }))
+        );
+        assert!(parse_args(&s(&["--input-device"])).is_err());
+        assert!(parse_args(&s(&["--output-device"])).is_err());
     }
 
     #[test]

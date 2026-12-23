@@ -27,6 +27,16 @@ export function formatDeviceWarning(warning: {
     return `Separate audio clocks${pair}; echo cancellation may degrade.`;
   }
 
+  if (warning.reason === 'device_not_found') {
+    const missing: string[] = [];
+
+    if (warning.input) missing.push(`input device "${warning.input}"`);
+
+    if (warning.output) missing.push(`output device "${warning.output}"`);
+
+    return `Using the system default; not found: ${missing.join(', ') || 'audio device'}.`;
+  }
+
   return `Audio device warning${pair}: ${warning.reason}`;
 }
 

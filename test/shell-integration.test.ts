@@ -12,15 +12,17 @@ import { CAPTURE_FRAME_BYTES } from '../src/core/live-interactions.ts';
 import { DELEGATION_CUSTOM_TYPE } from '../src/core/prompt.ts';
 import { DEVICE_WARNING_TTL_MS, type VoiceStripView } from '../src/core/view-model.ts';
 import {
+  audioHostArgs,
   createFakeAudioHost,
   maxHeldPlaybackBytes,
   resolveHostBinaryPath,
   startAudioHost,
   type AudioHostProcessLike,
+  type AudioHostRequest,
   type DeviceWarning,
 } from '../src/shell/audio-client.ts';
 import { VoiceRuntime } from '../src/shell/runtime.ts';
-import { DEFAULT_SETTINGS } from '../src/shell/settings.ts';
+import { DEFAULT_SETTINGS, type VoiceSettings } from '../src/shell/settings.ts';
 import { createFakeLiveSessionPort } from '../src/shell/ws-client.ts';
 import { runScriptedCustom } from './overlay-driver.ts';
 
@@ -44,12 +46,19 @@ test('resolveHostBinaryPath finds host binary from dist/src/shell and nested dis
   // Before the binary exists, falls back to the default 3-level ancestor candidate.
   assert.equal(resolveHostBinaryPath(normalModuleUrl), expectedBinary);
 
+  // Pi loads src/ directly, one level shallower: host/Cargo.toml marks the package root.
+  const sourceModuleUrl = pathToFileURL(path.join(root, 'src', 'shell', 'audio-client.ts'));
+  fs.mkdirSync(path.join(root, 'host'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'host', 'Cargo.toml'), '');
+  assert.equal(resolveHostBinaryPath(sourceModuleUrl), expectedBinary);
+
   fs.mkdirSync(path.dirname(expectedBinary), { recursive: true });
   fs.writeFileSync(expectedBinary, '');
 
   // Resolves from both normal dist/src/shell/ and hot-reloaded dist/.reload/<sha256>/src/shell/.
   assert.equal(resolveHostBinaryPath(normalModuleUrl), expectedBinary);
   assert.equal(resolveHostBinaryPath(reloadModuleUrl), expectedBinary);
+  assert.equal(resolveHostBinaryPath(sourceModuleUrl), expectedBinary);
 
   // PI_VOICE_HOST env override still wins.
   process.env.PI_VOICE_HOST = '/custom/pi-voice-host';
@@ -103,6 +112,44 @@ test('audio-client spawns host with 16kHz/40ms flags, passes exact 1280B frames,
   );
   assert.equal(warnings.length, 1);
   assert.equal(warnings[0]?.reason, 'separate_clock_domains');
+});
+
+test('audioHostArgs passes chosen devices and omits blank ones', () => {
+  const base = ['--control-fd', '3', '--capture-rate', '16000', '--frame-ms', '40', '--max-playout-ms', '240'];
+
+  assert.deepEqual(audioHostArgs({ maxPlayoutMs: 240 }), base);
+  assert.deepEqual(audioHostArgs({ maxPlayoutMs: 240, inputDevice: '', outputDevice: '  ' }), base);
+  assert.deepEqual(
+    audioHostArgs({ maxPlayoutMs: 240, inputDevice: ' Shure MV7 ', outputDevice: 'Studio Display Speakers' }),
+    [...base, '--input-device', 'Shure MV7', '--output-device', 'Studio Display Speakers'],
+  );
+  assert.deepEqual(audioHostArgs({ maxPlayoutMs: 240, outputDevice: 'AirPods' }), [...base, '--output-device', 'AirPods']);
+});
+
+test('VoiceRuntime passes the saved input and output devices to the audio host', async () => {
+  const requests: AudioHostRequest[] = [];
+
+  const runtime = new VoiceRuntime({
+    piBridge: { startTurn() {}, steerTurn() {}, abortTurn() {}, resetTracking() {}, dispose() {} },
+    ui: { onUpdate() {}, onNotify() {} },
+    startAudioHost: async request => {
+      requests.push(request);
+
+      return createFakeAudioHost();
+    },
+    createWsClient: () => createFakeLiveSessionPort(),
+  });
+
+  const ctx = {
+    sessionManager: { getBranch: () => [] },
+  } as unknown as Parameters<VoiceRuntime['start']>[0]['ctx'];
+
+  const settings: VoiceSettings = { ...DEFAULT_SETTINGS, inputDevice: 'Shure MV7', outputDevice: 'Studio Display Speakers' };
+
+  await runtime.start({ ctx, settings, apiKey: Redacted.make('test-key') });
+  await runtime.stop();
+
+  assert.deepEqual(requests, [{ maxPlayoutMs: 240, inputDevice: 'Shure MV7', outputDevice: 'Studio Display Speakers' }]);
 });
 
 test('voiceExtension wires commands, pi_run/steer/cancel bridge, reconnect, and keeps live audio unmuted on typed Pi turns', async t => {

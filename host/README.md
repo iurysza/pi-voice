@@ -49,10 +49,12 @@ Each capture frame is then 1,280 bytes. Duplex uses a 240 ms playout limit and l
 | `--capture-rate N` | `24000` | `16000` or `24000` |
 | `--frame-ms N` | `20` | `20` or `40` |
 | `--max-playout-ms N` | Off | `40` to `10000` |
+| `--input-device NAME` | System default | An input device name |
+| `--output-device NAME` | System default | An output device name |
 | `--list-devices` | | Print the default devices and rates as JSON |
 | `--version` | | Print the version |
 
-The host always opens the system default input and output devices.
+Device names match exactly first, then ignoring case. If a name is not found, the host sends a `device_warning` event and opens the system default. Pi Voice passes these options when `inputDevice` or `outputDevice` is set.
 
 ### Control commands
 
@@ -69,7 +71,7 @@ The host ignores unknown bytes. Closing the control pipe is not an error.
 | Event | Meaning |
 | --- | --- |
 | `ready` | Devices are open. Includes input, output, and capture rates, frame size, and playout limit. |
-| `device_warning` | Input and output appear to use separate hardware clocks, which can weaken echo cancellation. |
+| `device_warning` | `reason` is `separate_clock_domains` when input and output appear to use separate hardware clocks, which can weaken echo cancellation, or `device_not_found` when a requested device is missing. For `device_not_found`, `input` and `output` hold only the missing names. |
 | `error` | A fatal error. The host then exits with code 1. |
 
 The host exits with code 0 after stdin closes and playback finishes, or when stdout closes. Capture audio that waits more than 500 ms for processing is a fatal error.

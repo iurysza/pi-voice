@@ -373,6 +373,17 @@ test('captions omit repeated speaker labels on consecutive and wrapped lines, ke
   }
 });
 
+test('formatDeviceWarning names only the devices that were not found', () => {
+  assert.equal(
+    formatDeviceWarning({ reason: 'device_not_found', input: 'Shure MV7', output: '' }),
+    'Using the system default; not found: input device "Shure MV7".',
+  );
+  assert.equal(
+    formatDeviceWarning({ reason: 'device_not_found', input: 'Shure MV7', output: 'AirPods' }),
+    'Using the system default; not found: input device "Shure MV7", output device "AirPods".',
+  );
+});
+
 test('transient device warning renders in voice strip before TTL, expires cleanly at TTL, and never overflows 10..120', () => {
   let session = reduceSession(initialSessionState(), { tag: 'start_requested', mode: 'duplex' }, 1_000).state;
   session = reduceSession(session, { tag: 'host_ready' }, 1_050).state;

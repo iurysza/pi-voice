@@ -1,4 +1,4 @@
-//! CPAL streams on the default devices. Callbacks allocate nothing and take no locks.
+//! CPAL streams on the chosen or default devices. Callbacks allocate nothing and take no locks.
 //! Adapted from Codex `voice-host/src/devices.rs` (Apache-2.0, openai/codex rust-v0.155.0).
 
 use std::sync::Arc;
@@ -29,6 +29,9 @@ pub struct Devices {
     _output: cpal::Stream,
     pub input_name: Option<String>,
     pub output_name: Option<String>,
+    /// Requested names that matched nothing, so the system default was opened instead.
+    pub missing_input: Option<String>,
+    pub missing_output: Option<String>,
     pub input_rate: u32,
     pub output_rate: u32,
 }
@@ -122,6 +125,46 @@ fn name(device: &cpal::Device) -> Option<String> {
     device.description().ok().map(|d| d.name().to_string())
 }
 
+/// Finds `wanted` by exact name, then ignoring case. The first match wins.
+fn find_by_name<T>(candidates: Vec<(String, T)>, wanted: &str) -> Option<T> {
+    let folded = wanted.to_lowercase();
+    let index = candidates
+        .iter()
+        .position(|(name, _)| name == wanted)
+        .or_else(|| {
+            candidates
+                .iter()
+                .position(|(name, _)| name.to_lowercase() == folded)
+        })?;
+    candidates.into_iter().nth(index).map(|(_, device)| device)
+}
+
+/// Returns the device to open, plus the requested name when it was not found.
+fn select<T>(
+    wanted: Option<&str>,
+    candidates: impl FnOnce() -> Vec<(String, T)>,
+    default: impl FnOnce() -> Option<T>,
+) -> (Option<T>, Option<String>) {
+    let Some(wanted) = wanted else {
+        return (default(), None);
+    };
+    match find_by_name(candidates(), wanted) {
+        Some(device) => (Some(device), None),
+        None => (default(), Some(wanted.to_string())),
+    }
+}
+
+/// A backend that cannot enumerate devices yields no candidates, so the default is used.
+fn named<I: Iterator<Item = cpal::Device>>(
+    devices: Result<I, cpal::Error>,
+) -> Vec<(String, cpal::Device)> {
+    devices
+        .into_iter()
+        .flatten()
+        .filter_map(|device| Some((name(&device)?, device)))
+        .collect()
+}
+
 pub fn list() -> Info {
     let host = cpal::default_host();
     let input = host.default_input_device();
@@ -158,15 +201,25 @@ macro_rules! stream {
     };
 }
 
-/// Opens both default devices. `make_buffers` receives (input_rate, output_rate).
+/// Opens the named devices, or the system defaults. `make_buffers` receives (input_rate, output_rate).
 pub fn open(
+    input_device: Option<&str>,
+    output_device: Option<&str>,
     make_buffers: impl FnOnce(u32, u32) -> Arc<Buffers>,
 ) -> Result<(Devices, Arc<Buffers>), String> {
     let host = cpal::default_host();
-    let input = host
-        .default_input_device()
-        .ok_or("microphone unavailable")?;
-    let output = host.default_output_device().ok_or("speaker unavailable")?;
+    let (input, missing_input) = select(
+        input_device,
+        || named(host.input_devices()),
+        || host.default_input_device(),
+    );
+    let (output, missing_output) = select(
+        output_device,
+        || named(host.output_devices()),
+        || host.default_output_device(),
+    );
+    let input = input.ok_or("microphone unavailable")?;
+    let output = output.ok_or("speaker unavailable")?;
     let input_name = name(&input);
     let output_name = name(&output);
     let input_config = input
@@ -214,6 +267,8 @@ pub fn open(
             _output: output_stream,
             input_name,
             output_name,
+            missing_input,
+            missing_output,
             input_rate: input_config.sample_rate(),
             output_rate: output_config.sample_rate(),
         },
@@ -350,7 +405,7 @@ mod tests {
     fn separate_clock_domains_detects_mismatched_hardware() {
         assert!(separate_clock_domains(
             Some("MacBook Pro Microphone"),
-            Some("Iury's AirPods Pro")
+            Some("Alex's AirPods Pro")
         ));
         assert!(separate_clock_domains(
             Some("Shure MV7"),
@@ -370,14 +425,37 @@ mod tests {
             Some("Built-in Output")
         ));
         assert!(!separate_clock_domains(
-            Some("Iury's AirPods Pro"),
-            Some("Iury's AirPods Pro")
+            Some("Alex's AirPods Pro"),
+            Some("Alex's AirPods Pro")
         ));
         assert!(!separate_clock_domains(
             Some("Studio Display Microphone"),
             Some("Studio Display Speakers")
         ));
         assert!(!separate_clock_domains(None, Some("MacBook Pro Speakers")));
+    }
+
+    #[test]
+    fn device_selection_prefers_exact_then_ignores_case_then_uses_default() {
+        let devices = || {
+            vec![
+                ("shure mv7".to_string(), 1),
+                ("Shure MV7".to_string(), 2),
+                ("Studio Display Speakers".to_string(), 3),
+            ]
+        };
+        let pick = |wanted| select(wanted, devices, || Some(0));
+
+        assert_eq!(pick(Some("Shure MV7")), (Some(2), None));
+        assert_eq!(pick(Some("SHURE MV7")), (Some(1), None));
+        assert_eq!(pick(Some("studio display speakers")), (Some(3), None));
+        // Partial names do not match.
+        assert_eq!(pick(Some("Shure")), (Some(0), Some("Shure".to_string())));
+        assert_eq!(pick(None), (Some(0), None));
+        assert_eq!(
+            select::<i32>(Some("Shure"), Vec::new, || None),
+            (None, Some("Shure".to_string()))
+        );
     }
 
     #[test]

@@ -50,7 +50,7 @@
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "1.10.0",
-    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.11.0",
     "@earendil-works/pi-tui": "1.10.0",
     "@effect/language-service": "0.87.5",
     "@oxlint/plugins": "1.98.0",

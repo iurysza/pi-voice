@@ -4,7 +4,13 @@ description: Maps Pi Voice's runtime boundaries, session lifecycle, trust model,
 
 # Pi Voice architecture
 
-Pi Voice separates low-latency conversation from coding work. The live model listens, speaks, and decides when a request needs tools. The Pi agent keeps project context, selects tools, and completes the work. The [domain language](./CONTEXT.md) defines the actors in this model, while the [execution and type flow](./type-breakdown.md) maps these boundaries to concrete modules and types. The [two-model decision](./docs/adr/ADR-0001-separate-conversation-from-coding.md) explains why this separation is deliberate.
+Pi Voice separates low-latency conversation from coding work. Gemini Live listens, speaks, and decides when a request needs the workspace. The Pi agent keeps the project context and does the work. The [domain language](./CONTEXT.md) defines these actors, the [type breakdown](./type-breakdown.md) maps them to code, and [ADR-0001](./docs/adr/ADR-0001-separate-conversation-from-coding.md) explains the split.
+
+The code has three layers:
+
+- **Functional core (`src/core/`)**: pure reducers and codecs with no I/O. Callers pass in the current time.
+- **Imperative shell (`src/shell/`, `extensions/voice.ts`)**: runs effects against Pi, the WebSocket, the audio host, and the file system.
+- **Rust audio host (`host/`)**: a child process that owns the audio devices and echo cancellation.
 
 ## System context
 
@@ -12,152 +18,150 @@ Pi Voice separates low-latency conversation from coding work. The live model lis
 flowchart LR
   User[User]
 
-  subgraph Local[Local Pi process]
-    Capture[SoX capture]
-    Session[Pi Voice session]
-    Playback[SoX playback]
+  subgraph Local[Local machine]
+    Host[Rust audio host<br/>AEC3, NS, AGC]
+    Runtime[Voice runtime<br/>in the Pi process]
     Pi[Pi agent]
   end
 
-  Realtime[OpenAI Realtime or Gemini Live]
+  Gemini[Gemini Live<br/>/v1beta/interactions/live]
 
-  User -->|speech| Capture
-  Capture -->|24 kHz PCM| Session
-  Session <-->|audio and Realtime events| Realtime
-  Session -->|visible delegation| Pi
-  Pi -->|user-facing result| Session
-  Session -->|24 kHz PCM| Playback
-  Playback -->|speech| User
+  User <-->|speech| Host
+  Host -->|16 kHz PCM| Runtime
+  Runtime -->|24 kHz PCM| Host
+  Runtime <-->|audio, transcripts, tool calls| Gemini
+  Runtime -->|visible delegation| Pi
+  Pi -->|steps, prompts, final answer| Runtime
 ```
-
-The OpenAI Realtime connection never receives Pi's private reasoning or raw tool output. Pi Voice returns only a bounded, user-facing result.
 
 ## Component boundaries
 
-```mermaid
-flowchart TB
-  Extension[Extension integration<br/>extensions/voice.ts]
-  Coordinator[Session coordinator<br/>src/session.ts + src/domain.ts]
-  Media[Media port<br/>src/media.ts]
-  Transport[Transport port<br/>src/transport.ts, src/gemini-transport.ts]
-  Protocol[Realtime protocol<br/>src/protocol.ts]
-  Delegation[Delegation boundary<br/>src/delegation.ts]
-  Config[Settings and prompt<br/>src/settings.ts + src/prompt.ts]
-
-  Extension --> Coordinator
-  Extension --> Config
-  Coordinator --> Media
-  Coordinator --> Transport
-  Transport --> Protocol
-  Coordinator --> Delegation
-  Extension --> Delegation
-```
-
 | Boundary | Owns | Does not own |
 | --- | --- | --- |
-| Extension integration | `/voice`, Pi events, overlays, visible messages, session lifetime | Audio framing or Realtime event parsing |
-| Session coordinator | State transitions, capture and playback gates, delegation sequencing | Pi UI rendering or WebSocket details |
-| Media port | Microphone frames, player writes, SoX process lifetime | Speech detection or conversation state |
-| Transport port | WebSocket lifetime, outbound queue, typed inbound events | Pi turns or terminal UI |
-| Realtime protocol | OpenAI event shapes (`src/protocol.ts`), Gemini Live messages and the 24→16 kHz downsampler (`src/gemini.ts`), tool registration, audio and result messages. Both decode to the same `Inbound` events. | Network I/O |
-| Provider selection | `src/providers.ts` and `resolveSession` in `src/settings.ts`: provider, model, voice and endpoint per session, with cross-provider fallbacks | Credentials (read from env at start) |
-| Delegation boundary | Visible request wrapper and safe result filter | Coding work |
-| Call summary | `src/core/call-summary.ts`: on call end, the runtime turns that call's flushed transcript into one `pi-voice.call-summary` message (`[User]`/`[Voice]` lines, newest 12k chars, JSONL log path), sent with `triggerTurn: false` and rendered by `renderCallSummary`. Zero-turn calls inject nothing. Carryover skips these messages. | Starting agent turns |
-| Settings and prompt | Defaults, validation, persistence, live-model instructions, bounded session carryover (`src/context-carryover.ts`) | API credentials |
+| Extension (`extensions/voice.ts`) | `/voice`, mute shortcut, message renderers, strip mounting, session lifetime | State transitions or wire formats |
+| Runtime (`src/shell/runtime.ts`) | Dispatching events to reducers and running their effects | Policy decisions |
+| Session core (`src/core/session.ts`) | Lifecycle, mode capabilities, reconnection, idle auto-stop, cost estimates | Timers, sockets, processes |
+| Task ledger (`src/core/task-ledger.ts`) | The active Pi task, tool replies, deadlines, answer bounds | Sending Pi messages |
+| Wire codec (`src/core/live-interactions.ts`) | Encoding and validating Gemini Live messages | Network I/O |
+| WebSocket client (`src/shell/ws-client.ts`) | Connection legs, auth header, queued control messages | Reconnection policy |
+| Audio client (`src/shell/audio-client.ts`) | Host process, framing, playback backpressure, control commands | Signal processing |
+| Pi bridge (`src/shell/pi-bridge.ts`) | Delegation messages, Pi step and prompt events, final answer extraction | Task state |
+| Captions and view model (`src/core/captions.ts`, `src/core/view-model.ts`) | Caption rows and strip projections | Terminal rendering |
+| Prompt (`src/core/prompt.ts`) | System prompt, duplex styles, bounded session carryover | Settings persistence |
+| Settings (`src/shell/settings.ts`) | Defaults, validation, v1 migration, sparse saves | Storing API credentials |
+| Session log and call summary (`src/shell/session-log.ts`, `src/core/call-summary.ts`) | Redacted JSONL events and the end-of-call transcript message | Starting agent turns |
 
-`VoiceLoop` depends on the `Media`, `Transport`, and `Host` interfaces. Fake implementations use those same ports in deterministic tests.
+## Modes
 
-## Starting a voice session
+`capabilitiesForMode()` turns a mode into explicit capabilities. Other code reads those capabilities instead of checking model names.
+
+| Capability | `duplex` | `live` |
+| --- | --- | --- |
+| Default model | `gemini-live-duplex-1` | `gemini-live-1` |
+| Full-duplex speech | Yes | No |
+| Text pushed mid-session | No | Yes |
+| Server interruption flushes playback | No | Yes |
+| Billing estimate | Connected time plus thinking tokens | Tokens |
+| Playout ceiling | 240 ms | 500 ms |
+
+## Starting a session
 
 ```mermaid
 sequenceDiagram
   actor User
-  participant Extension as Pi extension
-  participant Settings
-  participant Media as SoX media
-  participant Transport as Realtime transport
-  participant Model as Live model
+  participant Extension
+  participant Runtime
+  participant Host as Rust audio host
+  participant Gemini as Gemini Live
 
   User->>Extension: /voice start
-  Extension->>Settings: loadSettings()
-  Settings-->>Extension: VoiceSettings
-  Extension->>Media: acquire capture and playback
-  Extension->>Transport: acquire WebSocket
-  Extension->>Transport: session.update
-  Transport->>Model: instructions, audio config, delegate_to_pi
-  Model-->>Transport: session.created or session.updated
-  Transport-->>Extension: session_ready
-  Extension-->>User: listening
+  Extension->>Extension: load settings and API key
+  Extension->>Runtime: start
+  par Audio
+    Runtime->>Host: spawn
+    Host-->>Runtime: ready
+  and Conversation
+    Runtime->>Gemini: interaction.create with silent carryover
+    Gemini-->>Runtime: interaction created
+  end
+  Runtime-->>User: listening
 ```
 
-A session becomes active after local resources start and the Realtime endpoint reports a session event. A ten-second timeout closes the resources and permits one clean retry.
+A session goes live only when both the host and the interaction are ready. Startup fails after 15 seconds. There is no automatic startup retry.
+
+Carryover holds up to three recent Pi turns and 4,500 characters. It uses `input_mode: "silent"`, so the voice does not reply to it.
 
 ## Delegating a coding request
 
 ```mermaid
 sequenceDiagram
-  actor User
-  participant Media as SoX capture
-  participant Model as Live model
-  participant Session as VoiceLoop
+  participant Gemini as Gemini Live
+  participant Ledger as Task ledger
   participant Pi as Pi agent
-  participant Speaker as SoX playback
 
-  User->>Media: speaks
-  Media->>Session: PCM frames
-  Session->>Model: input_audio_buffer.append
-  Model-->>Session: delegate_to_pi(input)
-  Session->>Pi: visible realtime_delegation
-  Pi-->>Session: user-facing result
-  Session->>Model: BACKEND result + function output
-  Model-->>Session: audio deltas
-  Session->>Speaker: PCM bytes
-  Speaker-->>User: spoken result
+  Gemini->>Ledger: pi_run(summary, request)
+  Ledger->>Pi: visible pi-voice.delegation message
+  alt Pi settles within 10 seconds
+    Pi-->>Ledger: final answer
+    Ledger-->>Gemini: completed result
+  else Task is still running
+    Ledger-->>Gemini: running, with current step
+    Gemini->>Ledger: pi_wait(task_id)
+    Pi-->>Ledger: final answer
+    Ledger-->>Gemini: completed result
+  end
 ```
 
-The live model can answer a self-contained spoken question without delegation. Requests that need files, commands, lookups, or tools cross the visible delegation boundary.
+| Tool | Behavior |
+| --- | --- |
+| `pi_run` | Starts a task. Replies with the result or a progress snapshot after 10 seconds. A second call returns `already_running`. |
+| `pi_wait` | Waits up to 12 seconds for completion or a Pi prompt. |
+| `pi_steer` | Sends a correction to the running task and increments its version. |
+| `pi_cancel` | Aborts the running Pi task. |
 
-Pi Voice ignores duplicate handoff identifiers. It also ties queued speech to an input generation, so a result from an older spoken turn cannot play after typed input supersedes that turn.
+If a task finishes while no tool call is waiting, `live` mode pushes the result as text. `duplex` mode cannot accept that push, so the ledger keeps the result until the model calls `pi_wait`.
+
+If Pi opens a prompt, a waiting call returns `needs_user_input`. The user answers in the terminal.
+
+Ending a call clears the ledger but does not abort the Pi task.
 
 ## Session state
 
 ```mermaid
 stateDiagram-v2
-  [*] --> inactive
-  inactive --> starting: start
-  starting --> active: local resources and Realtime ready
-  starting --> stopping: stop or startup retry
-  active --> stopping: stop, restart, or shutdown
-  stopping --> inactive: resources close
-  starting --> inactive: fatal failure
-  active --> inactive: fatal failure or socket close
+  [*] --> idle
+  idle --> connecting: start
+  connecting --> live: host and interaction ready
+  connecting --> stopping: stop, timeout, or error
+  live --> stopping: stop, idle timeout, disconnect, or error
+  stopping --> idle: resources closed
 ```
 
-The lifecycle has four phases. Muted and typing are flags within `starting` or `active`, not separate phases.
+Within `live`, the connection leg is `connected`, `draining`, or `reconnecting`. When Gemini asks for a reconnection, Pi Voice closes the current leg and reconnects to the same interaction, with up to three attempts. An unexpected disconnect ends the call.
 
-| Condition | Presented state | Capture | Playback |
-| --- | --- | --- | --- |
-| `phase === "starting"` | connecting | Enabled unless muted | Gated until active |
-| Active and `microphoneMuted` | muted | Disabled | Allowed when the latest input was voice |
-| Active and `speakerSuppressed` | typing | Enabled unless muted | Disabled |
-| Active without either flag | listening | Enabled | Allowed when the latest input was voice |
-| `phase === "stopping"` | stopping | Disabled | Disabled |
+Mute is a field on `live`, not a separate state. The host keeps capture and echo cancellation running and emits silent frames. Duplex still sends those frames to keep its audio clock running. Live does not.
 
-A failure resets the lifecycle to `inactive` and stores a message for the host to report.
+The idle auto-stop applies only to duplex. It waits for the speaker to be idle and for any delegated task to finish.
+
+## Ending a call
+
+The runtime closes open transcripts, logs `session_end`, and adds one `pi-voice.call-summary` message to the Pi session. The message includes the newest 12,000 characters and the log path. It uses `triggerTurn: false`, so it never starts an agent turn. Calls without speech add nothing. Later carryover skips these summaries.
 
 ## Data and trust boundaries
 
-- Pi Voice reads `OPENAI_API_KEY` from the process environment. It redacts the value inside the Effect runtime and never writes it to settings.
-- `~/.config/pi-voice/settings.json` contains preferences only. The settings writer refuses credential-bearing, malformed, or symbolic-link files.
-- Microphone audio and conversation text cross the provider boundary (OpenAI Realtime or Gemini Live). Gemini auth uses the `x-goog-api-key` header so the key never appears in a URL or log.
-- Delegations enter the Pi transcript as visible `pi-voice.delegation` messages.
-- Pi results return to the live model only when `speakableFinalText()` accepts them. Empty text, private analysis, private commentary, and results over the token limit are not spoken.
-- A deliberate stop can flush unfinished user speech as a final delegation. A restart abandons unfinished speech to avoid creating an unintended Pi turn.
+- The API key comes from `GEMINI_API_KEY` or `GOOGLE_API_KEY`. It is held as a redacted value and sent in the `x-goog-api-key` header, never in the URL.
+- A custom WebSocket URL must use Google's Gemini host over `wss:` or a loopback address over `ws:`.
+- The settings writer refuses files that contain known credential keys, malformed JSON, or symbolic links.
+- Microphone audio, bounded carryover, task progress, and Pi's final answer cross the boundary to Google. Interactions are created with `store: false`.
+- `boundPiAnswer()` removes marked analysis and commentary blocks, omits binary data, and shortens answers over 14,000 characters to their start and end.
+- Incoming Gemini messages are decoded through schemas before they reach a reducer.
+- Session logs omit raw audio and redact recognized credentials. They still contain transcripts and tool data.
 
 ## Constraints
 
-- Realtime PCM uses signed mono 16-bit audio at 24 kHz.
-- SoX keeps audio local until Pi Voice sends microphone frames to OpenAI.
-- SoX does not provide acoustic echo cancellation. Headphones prevent speaker-to-microphone feedback.
-- OpenAI Realtime usage and Pi coding turns use separate providers and billing paths.
-- Pi Voice supports the native Pi TUI and pins its compatible Pi version.
+- Capture is mono 16-bit PCM at 16 kHz in 40 ms frames of 1,280 bytes. Playback is 24 kHz.
+- The Rust host is required. There is no fallback audio backend.
+- The host opens the system default devices. The saved `inputDevice` and `outputDevice` values do not reach it yet.
+- Separate input and output devices can drift apart and weaken echo cancellation. The host reports this as a device warning.
+- Voice requires Pi's native TUI.
+- Gemini usage and Pi model usage are billed separately.

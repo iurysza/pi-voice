@@ -1,12 +1,12 @@
 ---
-description: Records the decision to use SoX subprocesses behind Pi Voice's portable Media interface.
+description: Historical record of the v1 decision to use SoX subprocesses, superseded by ADR-0003.
 ---
 
 # ADR-0002: Use SoX for terminal audio
 
-This decision defines the local audio side of the [media boundary](../../architecture.md#component-boundaries). Read the [microphone audio flow](../../type-breakdown.md#microphone-audio) before changing framing or playback behaviour, and use the [domain language](../../CONTEXT.md#language) to distinguish local capture and playback from the Realtime conversation.
+**Superseded by [ADR-0003](./ADR-0003-use-a-rust-audio-host.md).** Pi Voice v2 no longer uses SoX or the `Media` interface. The rest of this record describes v1.
 
-> **Quick Reference** | Status: Accepted | Date: 2026-09-19
+> **Quick Reference** | Status: Superseded | Date: 2026-09-19
 > **Decision**: Run SoX `rec` and `play` subprocesses behind the `Media` interface for microphone capture and playback.
 > **Context**: A native Pi TUI extension needs audio without a browser, service, or platform-specific SDK.
 > **Alternatives**: Browser WebRTC, platform audio APIs, Node native audio modules
@@ -41,4 +41,4 @@ Pi Voice reads signed mono 16-bit PCM from `rec` and writes the same 24 kHz form
 
 ## Related
 
-The [runtime architecture](../../architecture.md) shows how the `Media` port fits into the session lifecycle. The [two-model decision](./ADR-0001-separate-conversation-from-coding.md) explains why this audio loop serves a live conversational model while Pi retains coding work.
+The [two-model decision](./ADR-0001-separate-conversation-from-coding.md) explains why this audio loop serves a live conversational model while Pi retains coding work.

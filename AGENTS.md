@@ -1,10 +1,10 @@
-# AGENTS.md — Pi Voice
+# AGENTS.md: Pi Voice
 
 > Map, not manual. Start here, then follow pointers. Keep this file short so the task stays in context.
 
 ## Purpose
 
-Pi Voice is a [Pi](https://github.com/badlogic/pi-mono) extension: OpenAI Realtime handles live speech, then Pi Voice delegates coding work to the Pi agent the user already uses. The live model listens, speaks, and decides when work needs tools; Pi keeps context, tools, and the actual coding.
+Pi Voice is a [Pi](https://github.com/badlogic/pi-mono) extension. Google Gemini Live handles speech, a Rust process handles local audio and echo cancellation, and the user's Pi agent does the coding. The live model decides when work needs tools; Pi keeps the project context and runs them.
 
 ## ai-artifacts
 
@@ -17,6 +17,7 @@ Project how-it-works docs live under [`ai-artifacts/`](./ai-artifacts/). **Start
 | Runtime architecture | [`ai-artifacts/architecture.md`](./ai-artifacts/architecture.md) |
 | Type / execution flow | [`ai-artifacts/type-breakdown.md`](./ai-artifacts/type-breakdown.md) |
 | ADRs | [`ai-artifacts/docs/adr/INDEX.md`](./ai-artifacts/docs/adr/INDEX.md) |
+| Audio host and protocol | [`host/README.md`](./host/README.md) |
 | User-facing setup | [`README.md`](./README.md) |
 
 ## Closed loop
@@ -39,14 +40,15 @@ Requires **Node >= 22.19.0** (see [`.nvmrc`](./.nvmrc)).
 npm ci                 # or: npm install
 npm run lint           # oxlint
 npm run typecheck      # tsc --noEmit
-npm run build          # tsc; `prepare` also runs build
-npm test               # node --test dist/test/*.test.js  (build first)
+npm run build          # tsc + Rust audio host; `prepare` also runs build
+npm run build:host     # Rust audio host only (skipped without cargo)
+npm test               # node --test on dist/test (build first)
 npm run test:all       # typecheck && build && test
 npm run pack:check     # npm pack --dry-run
 npm run quality        # lint && test:all && pack:check  ← prefer this
 ```
 
-CI installs with `npm ci --ignore-scripts --no-audit --no-fund`. Automated tests use fake media and transport; live microphone / Realtime checks are manual.
+CI installs with `npm ci --ignore-scripts --no-audit --no-fund`. Automated tests use fake media and transport; live microphone and Gemini Live checks are manual. The Rust host needs Rust >= 1.91 and, on Linux, ALSA development headers. Set `PI_VOICE_SKIP_HOST=1` to skip its build. Run host tests with `cargo test --manifest-path host/Cargo.toml`.
 
 ## CI
 

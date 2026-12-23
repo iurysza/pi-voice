@@ -4,87 +4,164 @@
 
 <h1 align="center">Pi Voice</h1>
 
-<p align="center">Full-duplex voice pair programming inside Pi, built on Google's Live Interactions API and a real-time Rust WebRTC AEC audio host.</p>
+<p align="center">Talk to your coding agent, and keep talking while it works.</p>
 
 <p align="center">
   <a href="https://github.com/iurysza/pi-voice/actions/workflows/ci.yml"><img src="https://github.com/iurysza/pi-voice/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-3b82f6" alt="MIT licence"></a>
-  <a href="https://github.com/badlogic/pi-mono"><img src="https://img.shields.io/badge/Pi-1.10.0-7c3aed" alt="Pi 1.10.0"></a>
-  <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-2563eb" alt="macOS and Linux">
+  <a href="https://github.com/badlogic/pi-mono"><img src="https://img.shields.io/badge/Pi-%3E%3D1.0.0%20(tested%201.10.0)-7c3aed" alt="Pi 1.0.0 or later, tested on 1.10.0"></a>
+  <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20(experimental)-2563eb" alt="macOS, with experimental Linux support">
 </p>
 
-Pi Voice is a [Pi](https://github.com/badlogic/pi-mono) extension for hands-free coding sessions. Google Gemini Live (`gemini-live-duplex-1` for true full-duplex overlap, or `gemini-live-1` for low-cost multilingual coding) handles the spoken conversation while Pi runs your real coding tools and workspace turns.
+Pi Voice is an extension for [Pi](https://github.com/badlogic/pi-mono), the terminal coding agent. Google Gemini Live handles the conversation. Your Pi agent does the coding, with the model, tools, and project context you already use.
 
-## Architecture
+- **Speak naturally.** In duplex mode, you and the voice can talk at the same time.
+- **Keep talking while Pi works.** Ask for progress, change direction, or cancel a task by voice.
+- **Use your speakers.** Built-in echo cancellation reduces how much of its own voice the model hears.
+- **See the conversation.** Rolling captions, task status, and estimated cost sit in a strip inside Pi.
+- **Continue by typing.** When you hang up, the call transcript joins your Pi session as a collapsible card.
 
-Pi Voice v2 follows **Functional Core, Imperative Shell, plus a Real-Time Rust Audio Host**:
+## Quick start
 
-- **Functional Core (`src/core/`)**: Pure TypeScript discriminated-union state machines with zero I/O or wall-clock dependencies:
-  - `session.ts`: `SessionState` (`idle | connecting | live | stopping`), `ModeCapabilities` (`duplex` vs `live`), transparent `interaction.requires_reconnection` recovery, and Duplex idle cost guard.
-  - `task-ledger.ts`: Versioned Jarvis-inspired `TaskLedger` coordinating fast-ack tools (`pi_run`, `pi_wait`, `pi_steer`, `pi_cancel`) within 10–12 s windows, duplicate guards, late-settlement gating, and ~3,500-token head+tail answer bounding.
-  - `captions.ts`: 3-row Rolling Captions keyed by `transcript_id` and speaker with 900 ms merge windows.
-  - `live-interactions.ts`: Pure `/v1beta/interactions/live` wire codec with create-time `input_mode: "silent"` carryover and `interaction.status_update` usage tracking.
-  - `prompt.ts` & `view-model.ts`: Lean peer system prompt, verbatim Duplex `Backchannel` / `Interruption` presets, and pure voice-strip projections.
-- **Imperative Shell (`src/shell/`, `extensions/voice.ts`)**: Thin WebSocket client (`LiveSessionPort`), Rust host IPC client (`1,280`-byte 40 ms 16 kHz passthrough + fd 3 `M`/`U`/`F` soft-mute/flush), Pi event bridge (`tool_execution_start/end`, `ui_prompt_start/end`, `agent_end`, `agent_settled`), and TUI strip/settings overlays.
-- **Real-Time Rust Audio Host (`host/src/`)**: CoreAudio/CPAL I/O, WebRTC AEC3/NS/AGC (`sonora`), `rubato` 48 kHz → 16 kHz capture framing, soft-mute zero-PCM pacing, and clickless bounded playout (`240 ms` on Duplex, `500 ms` on Live).
+You need:
 
-## Requirements
+- Pi `>=1.0.0` (tested on `1.10.0`)
+- Node `>=22.19.0`
+- Rust `>=1.91` with `cargo`, to build the audio host
+- A [Gemini API key](https://aistudio.google.com/apikey) with Live API access
 
-- Pi `>=1.0.0`, Node `>=22.19.0`
-- Rust toolchain (`cargo`) to compile `host/target/release/pi-voice-host` (`npm run build:host`)
-- `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) exported in your shell environment (never stored in settings files)
+On Linux, you also need `pkg-config` and the ALSA development headers (`libasound2-dev` on Debian and Ubuntu). Linux support is experimental.
+
+**1. Clone and build**
 
 ```sh
-export GEMINI_API_KEY=...
+git clone https://github.com/iurysza/pi-voice.git
+cd pi-voice
+npm install
+npm run build:host
+```
+
+`npm install` compiles the extension. `npm run build:host` makes sure the audio host exists at `host/target/release/pi-voice-host`. If it reports that `cargo` is missing, install Rust and run it again.
+
+**2. Add it to Pi**
+
+```sh
+pi install "$PWD"
+```
+
+Pi loads the extension from this folder, so keep the clone. Installing straight from the Git URL does not work yet, because Pi skips the development dependencies needed for the build.
+
+**3. Start talking**
+
+```sh
+export GEMINI_API_KEY="your-key"
 pi
 ```
 
+Run `/voice` inside Pi and choose a mode. On macOS, allow your terminal to use the microphone when asked.
+
+## How it works
+
+```mermaid
+flowchart LR
+  You <-->|speech| Host[Rust audio host]
+  Host <-->|audio| Gemini[Gemini Live]
+  Gemini -->|task| Pi[Your Pi agent]
+  Pi -->|progress and result| Gemini
+```
+
+1. **You talk to Gemini Live.** It answers quick questions itself.
+2. **It hands workspace tasks to Pi.** Reading files, running commands, editing, and testing all happen in your normal Pi session. Each request appears there as a message you can inspect.
+3. **The conversation stays open.** If a task takes longer than about 10 seconds, the voice model gets a progress update and can keep talking. Only one voice task runs at a time.
+4. **You can step in.** Say "use the other file" to steer the task, or "stop" to cancel it. If Pi needs approval, answer in the terminal.
+5. **You hang up.** Pi Voice adds a transcript card to the session without starting an agent turn. Your next typed request can refer to the call.
+
+Hanging up does not cancel a task that Pi has already started.
+
+## Modes and cost
+
+| | `duplex` (default) | `live` |
+| --- | --- | --- |
+| Model | `gemini-live-duplex-1` | `gemini-live-1` |
+| Conversation | Both sides can talk at once, with short acknowledgements while you speak | Turn-based; speaking interrupts the reply |
+| Finished Pi tasks | The voice model waits for or checks the result | Pi Voice can push the result into the conversation |
+| Estimated cost | $0.09 per minute connected, plus thinking tokens | Billed by token, about $0.023 per active minute |
+| Idle auto-stop | After 2 minutes by default | None |
+| Good for | Pairing and thinking out loud | Lower cost and multilingual use |
+
+Muting does not pause duplex billing. The idle timer stops an unused duplex session, but not while a Pi task is running.
+
+Costs are estimates based on rates built into Pi Voice. Check [Google's pricing](https://ai.google.dev/gemini-api/docs/pricing) for current rates. Pi's own model usage is separate.
+
 ## Controls
 
-| Control | What it does |
+| Command | What it does |
 | --- | --- |
-| `/voice` | Open the Voice action menu. |
-| `/voice start [duplex\|live]` | Start voice (or toggle stop when already active with no mode argument). |
-| `/voice stop` | Stop the active voice session cleanly. |
-| `/voice mute` (or `Alt+M`) | Soft-mute/unmute microphone while keeping CoreAudio & AEC3 warm. |
-| `/voice mode <duplex\|live>` | View or save default mode (`duplex` = `gemini-live-duplex-1`, `live` = `gemini-live-1`). |
-| `/voice settings` | Configure mode, Gemini voice, thinking level, Duplex style, Google Search, idle auto-stop, and audio devices. |
-| `/voice status` | Show active mode, model, duration, estimated cost, running Pi task, and session log path. |
-| `/voice log` | Show the current Pi session's persistent voice transcript and debug log path. |
+| `/voice` | Open the voice menu |
+| `/voice start` | Start in your default mode, or stop if voice is active |
+| `/voice start duplex` or `/voice start live` | Start in that mode, restarting any active call |
+| `/voice stop` | Hang up |
+| `/voice mute` or `Alt+M` | Mute or unmute the microphone during a call |
+| `/voice mode` | Show the default mode |
+| `/voice mode duplex` or `/voice mode live` | Save the default mode |
+| `/voice settings` | Change the voice, persona, conversation style, and other preferences |
+| `/voice status` | Show the mode, duration, estimated cost, current task, and log path |
+| `/voice log` | Show the log path |
 
-## Modes & Cost
+## Settings
 
-| Mode | Model | Feel | Billing & Idle |
-| --- | --- | --- | --- |
-| `duplex` (default) | `gemini-live-duplex-1` | True full-duplex overlap, backchannels, smooth barge-in | `$0.09/min` continuous; 5-minute idle auto-stop guard (configurable, `0` = off) |
-| `live` | `gemini-live-1` | Turn-based, 70+ languages, proactive Pi text pushes | Token-billed (~`$0.023/active min`), auto-suspends when idle |
-
-## Settings (`~/.config/pi-voice/settings.json`)
+Use `/voice settings`, or edit `~/.config/pi-voice/settings.json`. The file only needs values that differ from the defaults:
 
 ```json
 {
-  "mode": "duplex",
-  "model": "",
-  "voice": "Aoede",
-  "thinkingLevel": "medium",
-  "duplexStyle": "balanced",
-  "googleSearch": false,
-  "duplexIdleTimeoutMin": 5,
-  "inputDevice": "",
-  "outputDevice": "",
-  "muteShortcut": "alt+m",
-  "showStrip": true,
-  "showStatusLine": true
+  "mode": "live",
+  "voice": "Kore",
+  "duplexIdleTimeoutMin": 5
 }
 ```
 
-Legacy v1 keys (`provider`, `halfDuplex`, `vadThreshold`, `audioHost`, etc.) are automatically migrated on load and pruned on save.
+| Key | Default | Notes |
+| --- | --- | --- |
+| `mode` | `"duplex"` | `duplex` or `live` |
+| `voice` | `"Aoede"` | A prebuilt Gemini voice |
+| `duplexStyle` | `"balanced"` | `balanced`, `warm`, `sparring`, or `quiet`; duplex only |
+| `thinkingLevel` | `"low"` | `low`, `medium`, or `high` |
+| `duplexIdleTimeoutMin` | `2` | `0` to `120`; `0` turns auto-stop off |
+| `googleSearch` | `false` | Let the voice model search the web |
+| `voiceInstructions` | `""` | Extra persona or speaking style |
+| `liveInstructions` | `""` | Replaces the base voice prompt |
+| `muteShortcut` | `"alt+m"` | Restart Pi after changing it |
+| `showStrip` | `true` | Show captions, levels, task, and cost |
+| `showStatusLine` | `true` | Show a one-line status when the strip is off |
+| `model` | `""` | Override the model for the chosen mode |
 
-## Session debug logs (`~/.local/state/pi-voice/sessions/`)
+Audio uses your system's default input and output devices. The settings menu can save `inputDevice` and `outputDevice`, but the audio host does not use them yet. Change devices in your system settings, then restart the call.
 
-Each voice run appends structured JSONL events (session start/end, finalized user and model transcripts, tool calls and results, Pi delegation steps, reconnects, device warnings, and usage) to `~/.local/state/pi-voice/sessions/<piSessionId>.jsonl` (or `ephemeral-<timestamp>-<id>.jsonl` when no Pi session ID exists; override the directory with `PI_VOICE_LOG_DIR`).
+The API key comes only from `GEMINI_API_KEY` or `GOOGLE_API_KEY`. Do not put it in the settings file. Pi Voice converts supported v1 settings when it loads them and removes retired keys when you save.
 
-Starting voice also appends a `pi-voice.session` custom entry to the Pi session JSONL pointing back to the voice log path without adding anything to LLM context. When a call ends (hang-up, idle timeout, or disconnect) and anything was said, Pi Voice adds one `pi-voice.call-summary` message to the Pi session: the call's `[User]` / `[Voice]` transcript (newest 12,000 chars, with a pointer to the log for earlier turns) plus the log path. It renders as a collapsible card (`Ctrl+O` shows the transcript), does not start an agent turn, and gives your next typed request the call as context. Run `/voice log` or `/voice status` to view the active log path. API keys, auth headers, and raw audio payloads are never written to the log.
+## Session logs and privacy
+
+During a call, Pi Voice sends these to Google:
+
+- Microphone audio
+- Up to three recent Pi turns, as background context
+- Task progress and Pi's final answers, which can include code, commands, or file names
+
+Pi Voice also keeps a local JSONL log for each Pi session in `~/.local/state/pi-voice/sessions/`. It records transcripts, task requests, tool activity, errors, and usage. Set `PI_VOICE_LOG_DIR` to use another folder.
+
+Logs do not include raw audio. Pi Voice redacts API keys and auth headers it recognizes, but the logs still contain what you said and what Pi returned. Treat them as private.
+
+After a call with any speech, the transcript card holds up to 12,000 characters and links to the full log. Press `Ctrl+O` to expand it. The card becomes part of your Pi session, so your Pi model provider can receive it with your next request.
+
+## Troubleshooting
+
+| Problem | Try this |
+| --- | --- |
+| `Rust audio host missing` | Install Rust, then run `npm run build:host` in the clone |
+| `Gemini voice needs GEMINI_API_KEY` | Export the key in the shell that starts Pi |
+| `Gemini rejected GEMINI_API_KEY` | Check the key and its Live API access |
+| The voice hears itself | Use headphones, or use one device for both microphone and speakers |
+| No microphone input | Check your terminal's microphone permission and the system input device |
 
 ## Development
 
@@ -94,6 +171,17 @@ npm run quality
 cargo test --manifest-path host/Cargo.toml
 ```
 
+`npm run quality` runs lint, type checks, the build, tests, and a package dry run. The build includes the Rust host when `cargo` is available. Set `PI_VOICE_SKIP_HOST=1` to skip it. Tests need no microphone, network, or API key.
+
+| Path | Contents |
+| --- | --- |
+| [`src/core/`](./src/core) | Pure state machines for sessions, tasks, captions, and the Gemini protocol |
+| [`src/shell/`](./src/shell) | WebSocket, audio process, Pi events, settings, logs, and UI |
+| [`extensions/voice.ts`](./extensions/voice.ts) | The `/voice` command and Pi integration |
+| [`host/`](./host/README.md) | Rust audio capture, playback, and echo cancellation |
+
+Start with the [architecture guide](./ai-artifacts/architecture.md) before making larger changes.
+
 ## Licence
 
-[MIT](LICENSE)
+Pi Voice is [MIT](./LICENSE) licensed. The audio host in [`host/`](./host/README.md) is Apache-2.0 and includes code adapted from Codex.

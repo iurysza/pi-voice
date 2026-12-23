@@ -4,18 +4,19 @@ description: Start here to understand Pi Voice's language, architecture, type fl
 
 # Pi Voice knowledge base
 
-Pi Voice adds spoken interaction to Pi without moving coding work out of the active Pi agent. Start with the [domain language](./CONTEXT.md) when a term such as *live model*, *delegation*, or *user-facing result* is unclear. Those definitions explain the actors used throughout the [runtime architecture](./architecture.md).
+Pi Voice adds spoken interaction to Pi without moving coding work out of the active Pi agent. Gemini Live handles the conversation, a Rust process handles local audio, and Pi does the coding.
 
-Use the [runtime architecture](./architecture.md) to understand where work belongs: the Pi extension hosts the command and UI, the session coordinator owns lifecycle policy, SoX implements local audio, and the Realtime transport carries validated events. When changing an implementation path, follow the [execution and type flow](./type-breakdown.md) to identify its input, output, effects, and trust boundary before editing code.
-
-The [architectural decision records](./docs/adr/INDEX.md) explain why Pi Voice uses two model roles and SoX. Read the relevant decision before proposing a different delegation model, audio backend, or runtime boundary.
+| Need | Read |
+| --- | --- |
+| The meaning of a term such as *live model* or *delegation* | [Domain language](./CONTEXT.md) |
+| Which component owns a behavior | [Runtime architecture](./architecture.md) |
+| Which module, type, or function to change | [Type breakdown](./type-breakdown.md) |
+| Why the design looks this way | [Architectural decision records](./docs/adr/INDEX.md) |
+| How the Rust process and its protocol work | [Audio host](../host/README.md) |
 
 ## Suggested routes
 
-If you need to change a spoken request or returned answer, start with [delegation and user-facing-result language](./CONTEXT.md#language), then read the [delegation sequence](./architecture.md#delegating-a-coding-request) and the [delegation type flow](./type-breakdown.md#delegation).
-
-If you need to change capture, playback, or latency handling, start with the [SoX decision](./docs/adr/ADR-0002-use-sox-for-terminal-audio.md), then use the [media boundary](./architecture.md#component-boundaries) and [microphone audio flow](./type-breakdown.md#microphone-audio) to find the owning port.
-
-If you need to change session startup, retries, or shutdown, read the [session state model](./architecture.md#session-state) alongside the [startup execution tree](./type-breakdown.md#start-a-session).
-
-For the Undici security-update block and alignment between Pi dependency pins and the startup guard, read the [Pi 1.5 dependency update](./pi-1.5-dependency-update.md).
+- **Spoken requests and Pi results**: read the [delegation sequence](./architecture.md#delegating-a-coding-request), then the [delegation flow](./type-breakdown.md#delegate-a-request).
+- **Capture, playback, echo, or latency**: read the [audio host decision](./docs/adr/ADR-0003-use-a-rust-audio-host.md), then the [microphone flow](./type-breakdown.md#microphone-audio).
+- **Startup, reconnection, or shutdown**: read the [session state model](./architecture.md#session-state), then the [startup flow](./type-breakdown.md#start-a-session).
+- **Pi version support**: read the [Pi dependency notes](./pi-1.5-dependency-update.md). They cover the current range and the earlier exact pins.

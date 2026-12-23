@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./assets/pi-voice-cover.png" alt="A pixel-art microphone, waveform, and code screens at a midnight terminal desk" width="100%">
+  <img src="./assets/pi-voice-cover.png" alt="Layered matte-obsidian 2.5D acoustic relief with a voice waveform and terminal conversation linked in a shared bidirectional cyan and violet loop" width="100%">
 </p>
 
 <h1 align="center">Pi Voice</h1>

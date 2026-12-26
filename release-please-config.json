@@ -3,7 +3,21 @@
   "packages": {
     ".": {
       "release-type": "node",
-      "package-name": "@iurysza/pi-voice"
+      "package-name": "@iurysza/pi-voice",
+      "include-component-in-tag": false,
+      "include-v-in-tag": true,
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "host/Cargo.toml",
+          "jsonpath": "$.package.version"
+        },
+        {
+          "type": "toml",
+          "path": "host/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value == \"pi-voice-host\")].version"
+        }
+      ]
     }
   }
 }

@@ -16,13 +16,12 @@ concurrency:
 jobs:
   release-please:
     runs-on: ubuntu-latest
-    env:
-      RELEASE_PLEASE_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
     steps:
       - name: Create or update release PR
-        if: ${{ env.RELEASE_PLEASE_TOKEN != '' }}
         uses: googleapis/release-please-action@v4
         with:
-          token: ${{ env.RELEASE_PLEASE_TOKEN }}
+          # PRs opened with GITHUB_TOKEN do not start CI on their own.
+          # Close and reopen the release PR to run it.
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json

@@ -1,6 +1,6 @@
 {
   "name": "@iurysza/pi-voice",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Live full-duplex voice partner and coding-agent delegation for Pi (Gemini Live Interactions)",
   "license": "MIT",
   "type": "module",

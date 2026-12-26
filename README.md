@@ -43,7 +43,7 @@ flowchart LR
 
 1. You talk to Gemini Live, which answers quick questions itself.
 2. Gemini sends coding tasks to your Pi session as visible messages, one at a time.
-3. You can keep talking while Pi works to steer or cancel the task. Gemini receives progress updates after 10 seconds.
+3. You can keep talking while Pi works to steer or cancel the task. If a task takes longer than about 10 seconds, Gemini gets a progress update.
 4. When you hang up, Pi Voice adds a collapsible transcript card without starting a turn. Running Pi tasks keep going.
 
 ## Modes and cost
@@ -57,7 +57,7 @@ flowchart LR
 | Idle auto-stop | 2 minutes by default | None |
 | Best for | Pairing and thinking out loud | Lower cost and multilingual use |
 
-Muting does not pause duplex billing. The idle timer pauses while a Pi task runs. Estimates exclude Pi model usage. Check [Google's pricing](https://ai.google.dev/gemini-api/docs/pricing) for current rates.
+Muting does not pause duplex billing. Idle auto-stop does not end a call while a Pi task runs. Estimates exclude Pi model usage. Check [Google's pricing](https://ai.google.dev/gemini-api/docs/pricing) for current rates.
 
 ## Controls
 
@@ -94,7 +94,7 @@ Use `/voice settings` or edit `~/.config/pi-voice/settings.json` with only the k
 | `inputDevice` | `""` | Microphone name (system default if empty) |
 | `outputDevice` | `""` | Speaker name (system default if empty) |
 
-Device names are case-insensitive, apply on the next call and fall back to system defaults with a warning if missing. Set your API key with `GEMINI_API_KEY` or `GOOGLE_API_KEY`, not in `settings.json`.
+Use the full device name (case does not matter). Device changes apply to the next call. If Pi Voice cannot find a device, it shows a warning and uses the system default. Set your API key with `GEMINI_API_KEY` or `GOOGLE_API_KEY`, not in `settings.json`.
 
 ## Logs and privacy
 
@@ -108,7 +108,7 @@ Transcript cards hold up to 12,000 characters, link to the log and expand with `
 
 | Problem | Fix |
 | --- | --- |
-| `Rust audio host missing` | Install Rust and reinstall, or run `npm run build:host` in a clone |
+| `Rust audio host missing` | Install Rust, then run `pi remove` and `pi install` with the same URL. In a clone, run `npm run build:host` |
 | `Gemini voice needs GEMINI_API_KEY` | Export the key in the shell that starts Pi |
 | `Gemini rejected GEMINI_API_KEY` | Check the key and Live API access |
 | The voice hears itself | Use headphones, or use one device for microphone and speakers |
